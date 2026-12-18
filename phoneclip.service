@@ -1,0 +1,16 @@
+[Unit]
+Description=Wayland and iPhone USB text clipboard
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionPathExists=%h/.config/phoneclip/device
+
+[Service]
+ExecStart=%h/.local/bin/phoneclip run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=graphical-session.target

@@ -325,11 +325,13 @@ func wirelessProxy(ctx context.Context, host, id string, record ios.PairRecord) 
 		if err != nil {
 			return nil, err
 		}
-		if svc.EnableServiceSSL {
-			if err := service.EnableSessionSsl(record); err != nil || !pairedPeer(service.Conn(), record) {
-				service.Close()
-				return nil, errors.New("could not authenticate the iPhone service")
-			}
+		if !svc.EnableServiceSSL {
+			service.Close()
+			return nil, errors.New("wireless service requires TLS")
+		}
+		if err := service.EnableSessionSsl(record); err != nil || !pairedPeer(service.Conn(), record) {
+			service.Close()
+			return nil, errors.New("could not authenticate the iPhone service")
 		}
 		service.Conn().SetDeadline(time.Time{})
 		return service.Conn(), nil

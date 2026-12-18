@@ -49,7 +49,7 @@ func testWaylandSocket(t *testing.T) *net.UnixListener {
 func TestWaylandProbeTimeout(t *testing.T) {
 	testWaylandSocket(t)
 	t.Setenv("DISPLAY", "")
-	if _, err := New(Options{}); !errors.Is(err, os.ErrDeadlineExceeded) {
+	if err := withWayland(t.Context(), func(wlControl) error { return nil }); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("expected Wayland timeout, got %v", err)
 	}
 }
@@ -152,9 +152,9 @@ func TestWaylandReadBounds(t *testing.T) {
 
 func TestWaylandWatchSkipsInitialAndPrimary(t *testing.T) {
 	c, source := controlPair(t)
-	ch := make(chan ChangeEvent, 4)
+	ch := make(chan struct{}, 4)
 	done := make(chan error, 1)
-	go func() { done <- c.watch(ch, false) }()
+	go func() { done <- c.watch(ch) }()
 	var req [3]uint32
 	if err := binary.Read(source, binary.NativeEndian, &req); err != nil || req != [3]uint32{wlDisplay, 12 << 16, wlReady} {
 		t.Fatal("no sync request")
@@ -171,7 +171,7 @@ func TestWaylandWatchSkipsInitialAndPrimary(t *testing.T) {
 	}
 }
 
-func TestWaylandWatchRechecksClipboardOnReconnect(t *testing.T) {
+func TestWaylandWatchSkipsClipboardOnReconnect(t *testing.T) {
 	c, server := controlPair(t)
 	for _, ev := range []struct{ id, op, arg uint32 }{
 		{wlDevice, 1, 20}, {wlDevice, 3, 21}, {wlReady, 0, 0}, {wlDevice, 2, 0},
@@ -180,8 +180,8 @@ func TestWaylandWatchRechecksClipboardOnReconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ch := make(chan ChangeEvent, 2)
-	if err := c.watch(ch, true); err != io.EOF || len(ch) != 1 {
+	ch := make(chan struct{}, 2)
+	if err := c.watch(ch); err != io.EOF || len(ch) != 0 {
 		t.Fatalf("reconnect sent %d notifications, err %v", len(ch), err)
 	}
 }

@@ -165,7 +165,11 @@ func (s *wlWriter) next() (bool, error) {
 			unix.Close(fd)
 			return false, nil
 		}
-		go writePaste(os.NewFile(uintptr(fd), "Wayland paste"), s.data)
+		data := s.data
+		if wlName(body) == hint {
+			data = []byte("secret")
+		}
+		go writePaste(os.NewFile(uintptr(fd), "Wayland paste"), data)
 	}
 	return false, nil
 }

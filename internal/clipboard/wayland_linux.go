@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/narasaka/universal-clipboard/internal/protocol"
+	"unicode/utf8"
 )
 
 // Data-control sends a list of MIME types before the selection event.
@@ -230,56 +230,68 @@ func (c wlControl) receive(ctx context.Context, id uint32, mime string, limit in
 	return data, err
 }
 
-func (b *linuxBackend) readWayland(ctx context.Context) (*protocol.ClipboardItem, error) {
-	var item *protocol.ClipboardItem
-	err := withWayland(ctx, func(c wlControl) error {
+var errSelectionTooLarge = errors.New("clipboard selection exceeds payload limit")
+
+const hint = "x-kde-passwordManagerHint"
+
+type Desktop struct{ owner wlOwner }
+
+func (d *Desktop) Close() { d.owner.close() }
+func (d *Desktop) Write(ctx context.Context, text string) error {
+	return d.owner.publish(ctx, []string{"UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING", "TEXT", hint}, []byte(text))
+}
+func (d *Desktop) Watch(ctx context.Context) <-chan struct{} {
+	ch := make(chan struct{}, 1)
+	go func() {
+		defer close(ch)
+		withWayland(ctx, func(c wlControl) error { return c.watch(ch) })
+	}()
+	return ch
+}
+func (d *Desktop) Read(ctx context.Context, limit int) string {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var text string
+	withWayland(ctx, func(c wlControl) error {
 		id, formats, err := c.offer()
 		if err != nil || id == 0 {
 			return err
 		}
-		for name := range formats {
-			if sensitiveFormat(name) {
+		for _, marker := range []string{strings.ToLower(hint), "org.nspasteboard.concealedtype", "org.nspasteboard.transienttype", "text/uri-list"} {
+			if _, ok := formats[marker]; ok {
 				return nil
 			}
 		}
-		item, err = b.selected(func(name string, limit int) ([]byte, error) {
-			mime, ok := formats[name]
-			if !ok {
-				return nil, nil
+		for _, name := range []string{"utf8_string", "text/plain;charset=utf-8", "text/plain", "string", "text"} {
+			if mime, ok := formats[name]; ok {
+				data, err := c.receive(ctx, id, mime, limit)
+				if err == nil && utf8.Valid(data) {
+					text = string(data)
+				}
+				return err
 			}
-			return c.receive(ctx, id, mime, limit)
-		})
-		return err
+		}
+		return nil
 	})
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return item, err
+	return text
 }
-
-// The engine seeds the initial selection separately. Use a sync barrier
-// to ignore the initial offer even if seeding timed out. An empty clipboard
-// may have no initial offer, so simply skipping the first copy loses data.
-func (c wlControl) watch(ch chan<- ChangeEvent, reconnect bool) error {
+func (c wlControl) watch(ch chan<- struct{}) error {
 	if err := c.request(wlDisplay, 0, wlWords(wlReady), nil); err != nil {
 		return err
 	}
 	notify := func() {
 		select {
-		case ch <- ChangeEvent{}:
+		case ch <- struct{}{}:
 		default:
 		}
 	}
-	ready, selected := false, false
+	ready := false
 	for {
 		id, op, body, err := c.event()
 		if err != nil {
 			return err
 		}
 		if id == wlReady {
-			if reconnect && selected {
-				notify()
-			}
 			ready = true
 			continue
 		}
@@ -293,9 +305,6 @@ func (c wlControl) watch(ch chan<- ChangeEvent, reconnect bool) error {
 			continue
 		}
 		offer := binary.NativeEndian.Uint32(body)
-		if op == 1 {
-			selected = offer != 0
-		}
 		if offer == 0 {
 			continue
 		}
@@ -304,19 +313,6 @@ func (c wlControl) watch(ch chan<- ChangeEvent, reconnect bool) error {
 		}
 		if ready && op == 1 {
 			notify()
-		}
-	}
-}
-
-func watchWayland(ctx context.Context, ch chan<- ChangeEvent) {
-	reconnect := false
-	for ctx.Err() == nil {
-		withWayland(ctx, func(c wlControl) error { return c.watch(ch, reconnect) })
-		reconnect = true
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
 		}
 	}
 }

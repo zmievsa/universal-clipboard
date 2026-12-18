@@ -3,11 +3,6 @@ package iphone
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -23,33 +18,10 @@ func TestLiveOnlyTextSync(t *testing.T) {
 	const desktopText = "one\ntwo"
 	events := make(chan struct{}, 8)
 	pushed := make(chan string, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.Path {
-		case "GET /v1/ios/stream":
-			fmt.Fprint(w, ": connected\n\n: keepalive\n\n")
-			for _, item := range []dict{
-				{"origin": origin, "text": "echo"},
-				{"origin": "linux", "text": ""},
-				{"origin": "linux", "text": strings.Repeat("🍏", 26)},
-				{"origin": "linux", "text": desktopText},
-			} {
-				data, _ := json.Marshal(item)
-				fmt.Fprintf(w, "data: %s\n\n", data)
-			}
-			w.(http.Flusher).Flush()
-			<-r.Context().Done()
-		case "POST /v1/ios/push":
-			if r.Header.Get("Content-Type") != "text/plain;charset=utf-8" {
-				t.Error("missing text content type")
-			}
-			data, _ := io.ReadAll(r.Body)
-			pushed <- string(data)
-		default:
-			t.Errorf("unexpected URL %s", r.URL)
-		}
-	}))
-	defer server.Close()
+	desktop := fakeDesktop{changes: make(chan struct{}, 1), pushed: pushed}
 
+	desktop.text = desktopText
+	desktop.changes <- struct{}{}
 	text := func(count int64, s string) snapshot {
 		return snapshot{revision{"board", count}, []any{dict{"types": []any{textTypes[0]}, "data": dict{textTypes[0]: dict{"data": []byte(s)}}}}}
 	}
@@ -94,7 +66,7 @@ func TestLiveOnlyTextSync(t *testing.T) {
 		}
 		return reply, nil
 	}
-	err := syncText(ctx, request, events, server.URL, 100)
+	err := syncText(ctx, request, events, desktop, 100)
 	if err == nil || err.Error() != "iPhone notifications stopped" {
 		t.Fatalf("sync: %v", err)
 	}
@@ -156,17 +128,7 @@ func TestSyncTextListedAfterRichFormats(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			pushed := make(chan string, 4)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPost {
-					data, _ := io.ReadAll(r.Body)
-					pushed <- string(data)
-					return
-				}
-				fmt.Fprint(w, ": connected\n\n")
-				w.(http.Flusher).Flush()
-				<-r.Context().Done()
-			}))
-			defer server.Close()
+			desktop := fakeDesktop{changes: make(chan struct{}, 1), pushed: pushed}
 
 			events := make(chan struct{}, 1)
 			events <- struct{}{}
@@ -186,7 +148,7 @@ func TestSyncTextListedAfterRichFormats(t *testing.T) {
 				count := int64(min(len(policies), 2))
 				return snapshot{revision{"board", count}, []any{dict{"types": tc.types, "data": data}}}, nil
 			}
-			err := syncText(ctx, request, events, server.URL, 100)
+			err := syncText(ctx, request, events, desktop, 100)
 			if err == nil || err.Error() != "iPhone notifications stopped" {
 				t.Fatalf("sync: %v", err)
 			}
@@ -204,16 +166,12 @@ func TestSyncTextListedAfterRichFormats(t *testing.T) {
 	}
 }
 
-func TestRejectReplayAndClosedStream(t *testing.T) {
-	for _, first := range []string{`data: {"text":"old"}`, ": connected"} {
-		t.Run(first, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, first) }))
-			defer server.Close()
-			calls := 0
-			err := syncText(t.Context(), func(dict) (snapshot, error) { calls++; return snapshot{}, nil }, nil, server.URL, 100)
-			if err == nil || calls != 1 {
-				t.Fatalf("calls=%d err=%v", calls, err)
-			}
-		})
-	}
+type fakeDesktop struct {
+	changes chan struct{}
+	text    string
+	pushed  chan string
 }
+
+func (d fakeDesktop) Watch(context.Context) <-chan struct{}      { return d.changes }
+func (d fakeDesktop) Read(context.Context, int) string           { return d.text }
+func (d fakeDesktop) Write(_ context.Context, text string) error { d.pushed <- text; return nil }

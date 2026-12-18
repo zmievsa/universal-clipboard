@@ -3,23 +3,26 @@ package iphone
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"time"
-
-	"github.com/narasaka/universal-clipboard/internal/phone"
+	"unicode/utf8"
 
 	"github.com/danielpaulus/go-ios/ios"
 )
 
 const changed = "com.apple.pasteboard.notify.changed"
-const origin = "iPhone (CoreDevice)"
 
-func Run(ctx context.Context, id string, wifi bool, port, limit int) error {
+type Desktop interface {
+	Watch(context.Context) <-chan struct{}
+	Read(context.Context, int) string
+	Write(context.Context, string) error
+}
+
+func Run(ctx context.Context, id string, wifi bool, desktop Desktop, limit int) error {
 	// A successful mount changes the advertised services. Reopen the
 	// tunnel once, including when running without a service manager.
-	err := runBridge(ctx, id, wifi, port, limit, true)
+	err := runBridge(ctx, id, wifi, desktop, limit, true)
 	if err != nil {
 		return err
 	}
@@ -27,11 +30,11 @@ func Run(ctx context.Context, id string, wifi bool, port, limit int) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(3 * time.Second):
-		return runBridge(ctx, id, wifi, port, limit, false)
+		return runBridge(ctx, id, wifi, desktop, limit, false)
 	}
 }
 
-func runBridge(ctx context.Context, id string, wifi bool, port, limit int, allowMount bool) error {
+func runBridge(ctx context.Context, id string, wifi bool, desktop Desktop, limit int, allowMount bool) error {
 	var proxy net.Conn
 	var device ios.DeviceEntry
 	for waiting := false; ; waiting = true {
@@ -105,7 +108,7 @@ func runBridge(ctx context.Context, id string, wifi bool, port, limit int, allow
 	}
 	events := make(chan struct{}, 1)
 	go watchPhone(ctx, notes, events)
-	return syncText(ctx, boardClient(conn, client), events, fmt.Sprintf("http://127.0.0.1:%d", port), limit)
+	return syncText(ctx, boardClient(conn, client), events, desktop, limit)
 }
 
 func watchPhone(ctx context.Context, notes ios.PlistCodecReadWriter, events chan<- struct{}) {
@@ -127,7 +130,7 @@ func watchPhone(ctx context.Context, notes ios.PlistCodecReadWriter, events chan
 
 // A single loop owns the board. Even if a notification arrives during SET,
 // its revision is recorded before the next PULL can run.
-func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, url string, limit int) error {
+func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, desktop Desktop, limit int) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	initial, err := request(pull("allPromised"))
@@ -135,11 +138,7 @@ func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, 
 		return errors.New("could not read the iPhone pasteboard revision")
 	}
 	seen := initial.revision
-	client := phone.Client{URL: url + "/v1/ios", Origin: origin}
-	copies, err := client.Subscribe(ctx, limit)
-	if err != nil {
-		return err
-	}
+	copies := desktop.Watch(ctx)
 	log.Print("Ready for native text copy and paste.")
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
@@ -147,9 +146,13 @@ func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case text, ok := <-copies:
+		case _, ok := <-copies:
 			if !ok {
-				return errors.New("UClip stream closed")
+				return errors.New("Wayland connection closed")
+			}
+			text := desktop.Read(ctx, limit)
+			if text == "" || len(text) > limit || !utf8.ValidString(text) {
+				continue
 			}
 			result, err := request(setText(text))
 			if err != nil {
@@ -188,9 +191,9 @@ func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, 
 			text = data.text()
 		}
 		seen = data.revision
-		if text != "" && len(text) <= limit {
-			if client.Push(ctx, text) != nil {
-				return errors.New("could not send phone copy to the local UClip daemon")
+		if text != "" && len(text) <= limit && utf8.ValidString(text) {
+			if desktop.Write(ctx, text) != nil {
+				return errors.New("could not write the Wayland clipboard")
 			}
 		}
 	}
