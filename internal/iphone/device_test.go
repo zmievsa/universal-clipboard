@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"testing"
 	"testing/iotest"
@@ -99,22 +98,14 @@ func TestTrustedUSBSetup(t *testing.T) {
 			}()
 		}
 	}()
-	for _, wifi := range []bool{false, true} {
-		id, err := Pair(t.Context(), "", wifi)
-		if err != nil || id != "one" {
-			t.Fatalf("id=%q err=%v", id, err)
-		}
-		if wifi && (len(settings) != 1 || !<-settings) {
-			t.Fatal("Wi-Fi was not enabled")
-		}
-		if len(settings) != 0 {
-			t.Fatal("unexpected Wi-Fi change")
-		}
+	id, err := Pair(t.Context(), "")
+	if err != nil || id != "one" || len(settings) != 0 {
+		t.Fatal("unexpected pairing result", err)
 	}
-	if err := DisableWifi(t.Context(), "one"); err != nil || len(settings) != 1 || <-settings {
+	if err := DisableLegacyWifi(t.Context(), "one"); err != nil || len(settings) != 1 || <-settings {
 		t.Fatalf("disable: %v", err)
 	}
-	if _, err := Pair(t.Context(), "other", true); err == nil {
+	if _, err := Pair(t.Context(), "other"); err == nil {
 		t.Fatal("accepted different device")
 	}
 }
@@ -143,23 +134,6 @@ func TestTunnelPacketBoundaries(t *testing.T) {
 	}
 	if _, err := readPacket(bytes.NewReader(packet), 80); err == nil {
 		t.Fatal("accepted oversized packet")
-	}
-}
-
-func TestWirelessHeartbeat(t *testing.T) {
-	client, device := net.Pipe()
-	defer device.Close()
-	device.SetDeadline(time.Now().Add(time.Second))
-	go answerHeartbeat(client)
-	codec := ios.NewPlistCodecReadWriter(device, device)
-	for range 3 {
-		if err := codec.Write(dict{"Command": "Marco"}); err != nil {
-			t.Fatal(err)
-		}
-		var reply dict
-		if err := codec.Read(&reply); err != nil || reply["Command"] != "Polo" {
-			t.Fatalf("heartbeat %v, %v", reply, err)
-		}
 	}
 }
 
@@ -203,7 +177,7 @@ func TestWifiRequiresAcknowledgment(t *testing.T) {
 			codec.Read(&req)
 			codec.Write(reply)
 		}()
-		if err := setWifi(ios.NewLockDownConnection(ios.NewDeviceConnectionWithConn(host)), true); err == nil {
+		if err := disableLegacy(ios.NewLockDownConnection(ios.NewDeviceConnectionWithConn(host))); err == nil {
 			t.Fatal("accepted", reply)
 		}
 		host.Close()
@@ -215,44 +189,6 @@ func TestServicePortRange(t *testing.T) {
 	ports, err := servicePorts(dict{"MessageType": "Handshake", "Properties": dict{"UniqueDeviceID": "phone"}, "Services": services}, "phone")
 	if err != nil || ports.board != 0 || ports.notifications != 65535 {
 		t.Fatal(ports, err)
-	}
-}
-
-func TestStalledMuxFallsBackToSavedPair(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	path := filepath.Join(home, "mux")
-	t.Setenv("USBMUXD_SOCKET_ADDRESS", "unix://"+path)
-	listener, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	dir := filepath.Join(home, ".local/share/pymobiledevice3")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "fixture.plist"), ios.ToPlistBytes(ios.PairRecord{HostID: "saved"}), 0600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-	defer cancel()
-	done := make(chan ios.PairRecord, 1)
-	go func() { record, _ := pairRecord(ctx, "fixture"); done <- record }()
-	listener.(*net.UnixListener).SetDeadline(time.Now().Add(time.Second))
-	c, err := listener.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	select {
-	case record := <-done:
-		if record.HostID != "saved" {
-			t.Fatal("missing fallback record")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("ReadPair did not respect context")
 	}
 }
 

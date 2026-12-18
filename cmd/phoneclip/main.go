@@ -28,7 +28,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	if len(args) != 1 {
-		return errors.New("usage: phoneclip pair | run | enable-wifi | disable-wifi | run-wifi")
+		return errors.New("usage: phoneclip pair | run | disable-legacy-wifi | run-wifi")
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
@@ -43,7 +43,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		pairCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 		defer cancel()
-		id, err := iphone.Pair(pairCtx, "", false)
+		id, err := iphone.Pair(pairCtx, "")
 		if err != nil {
 			return err
 		}
@@ -67,11 +67,8 @@ func run(ctx context.Context, args []string) error {
 	}
 	id := string(raw)
 	switch args[0] {
-	case "enable-wifi":
-		_, err := iphone.Pair(ctx, id, true)
-		return err
-	case "disable-wifi":
-		return iphone.DisableWifi(ctx, id)
+	case "disable-legacy-wifi":
+		return iphone.DisableLegacyWifi(ctx, id)
 	case "run", "run-wifi":
 		var desktop clipboard.Desktop
 		defer desktop.Close()

@@ -38,6 +38,13 @@ func runBridge(ctx context.Context, id string, wifi bool, desktop Desktop, limit
 	var proxy net.Conn
 	var device ios.DeviceEntry
 	for waiting := false; ; waiting = true {
+		if wifi {
+			if c, err := remoteWireless(ctx, id); err == nil {
+				proxy = c
+				log.Print("Connected via authenticated Wi-Fi.")
+				break
+			}
+		}
 		device, _ = usbPhone(usbDevices(ctx), id)
 		if device.Properties.SerialNumber != "" {
 			service, err := ios.ConnectToService(device, proxyName)
@@ -47,13 +54,6 @@ func runBridge(ctx context.Context, id string, wifi bool, desktop Desktop, limit
 			proxy = service.Conn()
 			log.Print("Connected via USB.")
 			break
-		}
-		if wifi {
-			if c, err := wireless(ctx, id); err == nil {
-				proxy = c
-				log.Print("Connected via Wi-Fi.")
-				break
-			}
 		}
 		if !waiting {
 			log.Print("Waiting for the paired iPhone.")
