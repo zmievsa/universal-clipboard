@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/zmievsa/universal-clipboard/internal/clipboard"
-	"github.com/zmievsa/universal-clipboard/internal/iphone"
 	"log"
 	"os"
 	"os/signal"
@@ -12,6 +10,9 @@ import (
 	"regexp"
 	"syscall"
 	"time"
+
+	"github.com/zmievsa/universal-clipboard/internal/clipboard"
+	"github.com/zmievsa/universal-clipboard/internal/iphone"
 )
 
 func main() {
@@ -21,7 +22,11 @@ func main() {
 		log.Fatal(err)
 	}
 }
+
 func run(ctx context.Context, args []string) error {
+	if err := os.Setenv("USBMUXD_SOCKET_ADDRESS", "unix:///var/run/usbmuxd"); err != nil {
+		return err
+	}
 	if len(args) != 1 {
 		return errors.New("usage: phoneclip pair | run | enable-wifi | disable-wifi | run-wifi")
 	}
