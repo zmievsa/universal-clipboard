@@ -62,6 +62,10 @@ cd ~/.config/deskclip
 openssl req -new -x509 -newkey ed25519 -nodes -days 3650 -subj /CN=deskclip -addext 'subjectAltName=DNS:deskclip' -keyout key.pem -out cert.pem
 ```
 
-Exchange only cert.pem over a trusted channel. Save the other desktop's certificate as peer.pem in the same directory. Keep key.pem private. In that directory create a file named connection with one line. Use `LISTEN=100.64.0.1:47158` on one desktop and `CONNECT=100.64.0.1:47158` on the other, replacing the example IP on both with the listener's own Tailscale address.
+Exchange only cert.pem over a trusted channel. Save the other desktop's certificate as peer.pem in the same directory. Keep key.pem private. In that directory create a file named connection with one line.
+
+For automatic LAN discovery via Avahi, use `LISTEN=:47158` on one desktop and `CONNECT=mdns` on the other, and allow TCP port 47158 from your LAN in the listener's firewall. The listener advertises `_deskclip._tcp` under a name derived from its certificate, and the peer connects only to matching certificates over mutual TLS.
+
+To pin a fixed address (for example over Tailscale), use `LISTEN=100.64.0.1:47158` on one desktop and `CONNECT=100.64.0.1:47158` on the other, replacing the example IP on both with the listener's own address.
 
 Run `systemctl --user daemon-reload` and `systemctl --user enable --now deskclip` on each desktop. Check `journalctl --user -u deskclip -n 10` and copy fresh text in each direction. To disconnect, run `systemctl --user disable --now deskclip`.

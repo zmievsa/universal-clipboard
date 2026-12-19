@@ -10,28 +10,56 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/zmievsa/universal-clipboard/internal/clipboard"
 )
 
-const limit = 256 << 10
+const (
+	limit             = 256 << 10
+	handshakeTimeout  = 5 * time.Second
+	dialTimeout       = 4 * time.Second
+	staticDialTimeout = 8 * time.Second
+	reconnectDelay    = 2 * time.Second
+	retryDelay        = 5 * time.Second
+	maxHandshakes     = 8
+)
+
+type clipboardStore interface {
+	Watch(ctx context.Context) <-chan struct{}
+	Read(ctx context.Context, limit int) string
+	Write(ctx context.Context, text string) error
+}
 
 func main() {
 	identity, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
 	if err != nil {
 		log.Fatal(err)
 	}
-	peer, err := os.ReadFile("peer.pem")
+	peerPEM, err := os.ReadFile("peer.pem")
+	if err != nil {
+		log.Fatal(err)
+	}
+	peerCert, err := parsePeerCertificate(peerPEM)
 	if err != nil {
 		log.Fatal(err)
 	}
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(peer) {
+	if !roots.AppendCertsFromPEM(peerPEM) {
 		log.Fatal("invalid peer certificate")
 	}
-	config := &tls.Config{Certificates: []tls.Certificate{identity}, MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "deskclip"}
+	config := &tls.Config{
+		Certificates: []tls.Certificate{identity},
+		MinVersion:   tls.VersionTLS13,
+		RootCAs:      roots,
+		ServerName:   "deskclip",
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	var desktop clipboard.Desktop
 	defer desktop.Close()
 	if address := os.Getenv("LISTEN"); address != "" {
@@ -42,42 +70,228 @@ func main() {
 			log.Fatal(err)
 		}
 		defer listener.Close()
-		log.Print("Waiting for peer")
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				log.Fatal(err)
+		if shouldAdvertise(address) {
+			if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+				name := serviceName(identity.Certificate[0])
+				log.Printf("Advertising %s on port %d", name, tcpAddr.Port)
+				go advertiseLoop(ctx, name, tcpAddr.Port)
 			}
-			serve(conn.(*tls.Conn), &desktop)
 		}
+		log.Print("Waiting for peer")
+		if err := listenAndServe(ctx, listener, &desktop); err != nil && ctx.Err() == nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	target := os.Getenv("CONNECT")
 	if target == "" {
 		log.Fatal("set LISTEN or CONNECT")
 	}
-	for {
-		conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 8 * time.Second}, "tcp", target, config)
-		if err == nil {
-			serve(conn, &desktop)
-		} else {
-			log.Print(err)
+	if target == "mdns" {
+		connectMDNS(ctx, serviceName(peerCert.Raw), config, &desktop)
+		return
+	}
+	connectStatic(ctx, target, config, &desktop)
+}
+
+func listenAndServe(ctx context.Context, listener net.Listener, desktop clipboardStore) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		<-runCtx.Done()
+		listener.Close()
+	}()
+	authed := make(chan *tls.Conn)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		var activeCancel context.CancelFunc
+		var activeConn *tls.Conn
+		var activeDone chan struct{}
+		stopActive := func() {
+			if activeCancel == nil {
+				return
+			}
+			activeCancel()
+			activeConn.Close()
+			<-activeDone
+			activeCancel = nil
+			activeConn = nil
+			activeDone = nil
 		}
-		time.Sleep(5 * time.Second)
+		defer stopActive()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case next := <-authed:
+				stopActive()
+				sessionCtx, sessionCancel := context.WithCancel(runCtx)
+				done := make(chan struct{})
+				activeCancel = sessionCancel
+				activeConn = next
+				activeDone = done
+				go func(c *tls.Conn) {
+					defer close(done)
+					serve(sessionCtx, c, desktop)
+				}(next)
+			}
+		}
+	}()
+	sem := make(chan struct{}, maxHandshakes)
+	var handshakes sync.WaitGroup
+	var acceptErr error
+	for {
+		raw, err := listener.Accept()
+		if err != nil {
+			if runCtx.Err() == nil {
+				acceptErr = err
+			}
+			break
+		}
+		conn, ok := raw.(*tls.Conn)
+		if !ok {
+			raw.Close()
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-runCtx.Done():
+			conn.Close()
+			continue
+		}
+		handshakes.Add(1)
+		go func(c *tls.Conn) {
+			defer handshakes.Done()
+			defer func() { <-sem }()
+			hsCtx, hsCancel := context.WithTimeout(runCtx, handshakeTimeout)
+			c.SetDeadline(time.Now().Add(handshakeTimeout))
+			err := c.HandshakeContext(hsCtx)
+			hsCancel()
+			if err != nil {
+				log.Print(err)
+				c.Close()
+				return
+			}
+			c.SetDeadline(time.Time{})
+			select {
+			case authed <- c:
+			case <-runCtx.Done():
+				c.Close()
+			}
+		}(conn)
+	}
+	cancel()
+	handshakes.Wait()
+	<-serveDone
+	return acceptErr
+}
+
+func connectMDNS(ctx context.Context, targetName string, config *tls.Config, desktop clipboardStore) {
+	var lastErr string
+	for ctx.Err() == nil {
+		addrs, err := discoverPeerAddresses(ctx, targetName)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err.Error() != lastErr {
+				log.Print(err)
+				lastErr = err.Error()
+			}
+			sleepContext(ctx, retryDelay)
+			continue
+		}
+		connected := false
+		for _, addr := range addrs {
+			if ctx.Err() != nil {
+				return
+			}
+			conn, dialErr := dialPeer(ctx, addr, dialTimeout, config)
+			if dialErr != nil {
+				err = dialErr
+				continue
+			}
+			lastErr = ""
+			connected = true
+			serve(ctx, conn, desktop)
+			break
+		}
+		if !connected {
+			if err != nil && err.Error() != lastErr {
+				log.Print(err)
+				lastErr = err.Error()
+			}
+			sleepContext(ctx, retryDelay)
+			continue
+		}
+		sleepContext(ctx, reconnectDelay)
 	}
 }
 
-func serve(conn *tls.Conn, desktop *clipboard.Desktop) {
-	defer conn.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := conn.HandshakeContext(ctx); err != nil {
-		log.Print(err)
-		return
+func connectStatic(ctx context.Context, target string, config *tls.Config, desktop clipboardStore) {
+	var lastErr string
+	for ctx.Err() == nil {
+		conn, err := dialPeer(ctx, target, staticDialTimeout, config)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err.Error() != lastErr {
+				log.Print(err)
+				lastErr = err.Error()
+			}
+			sleepContext(ctx, retryDelay)
+			continue
+		}
+		lastErr = ""
+		serve(ctx, conn, desktop)
+		sleepContext(ctx, retryDelay)
 	}
-	log.Print("Connected to paired desktop")
+}
+
+func dialPeer(ctx context.Context, addr string, timeout time.Duration, config *tls.Config) (*tls.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: timeout},
+		Config:    config,
+	}
+	raw, err := dialer.DialContext(dialCtx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return raw.(*tls.Conn), nil
+}
+
+func sleepContext(ctx context.Context, d time.Duration) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+func serve(ctx context.Context, conn *tls.Conn, desktop clipboardStore) {
+	defer conn.Close()
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopClose := context.AfterFunc(sessionCtx, func() {
+		conn.Close()
+	})
+	defer stopClose()
+	if !conn.ConnectionState().HandshakeComplete {
+		conn.SetDeadline(time.Now().Add(handshakeTimeout))
+		if err := conn.HandshakeContext(sessionCtx); err != nil {
+			log.Print(err)
+			return
+		}
+		conn.SetDeadline(time.Time{})
+	}
+	log.Printf("Connected to paired desktop (%s)", conn.RemoteAddr())
 	defer log.Print("Desktop disconnected")
-	changes := desktop.Watch(ctx)
+	changes := desktop.Watch(sessionCtx)
 	incoming := make(chan string)
 	go func() {
 		defer close(incoming)
@@ -90,7 +304,7 @@ func serve(conn *tls.Conn, desktop *clipboard.Desktop) {
 			if text != "" {
 				select {
 				case incoming <- text:
-				case <-ctx.Done():
+				case <-sessionCtx.Done():
 					return
 				}
 			}
@@ -101,20 +315,25 @@ func serve(conn *tls.Conn, desktop *clipboard.Desktop) {
 	for {
 		var text string
 		select {
+		case <-sessionCtx.Done():
+			return
 		case value, ok := <-incoming:
 			if !ok {
 				return
 			}
-			if err := desktop.Write(ctx, value); err != nil {
+			if err := desktop.Write(sessionCtx, value); err != nil {
 				log.Print(err)
 				return
 			}
 			continue
 		case _, ok := <-changes:
 			if !ok {
+				if sessionCtx.Err() != nil {
+					return
+				}
 				log.Fatal("Wayland watcher stopped")
 			}
-			text = desktop.Read(ctx, limit)
+			text = desktop.Read(sessionCtx, limit)
 			if text == "" || len(text) > limit {
 				continue
 			}
