@@ -22,12 +22,18 @@ import (
 
 const (
 	mdnsServiceType    = "_deskclip._tcp"
-	avahiBrowsePath    = "/usr/bin/avahi-browse"
-	avahiPublishPath   = "/usr/bin/avahi-publish-service"
 	mdnsBrowseTimeout  = 8 * time.Second
 	mdnsRetryInterval  = 2 * time.Second
 	minDiscoverableTCP = 1024
 )
+
+func findAvahiBinary(name string) (string, error) {
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return "", fmt.Errorf("%s not found; install avahi and start avahi-daemon", name)
+	}
+	return path, nil
+}
 
 type interfaceInfo struct {
 	physical bool
@@ -69,9 +75,22 @@ func advertiseLoop(ctx context.Context, name string, port int) {
 	portText := strconv.Itoa(port)
 	var lastErr string
 	for ctx.Err() == nil {
-		cmd := exec.CommandContext(ctx, avahiPublishPath, "-f", name, mdnsServiceType, portText)
+		publishPath, err := findAvahiBinary("avahi-publish-service")
+		if err != nil {
+			if err.Error() != lastErr {
+				log.Printf("mDNS advertise %s: %s", name, err.Error())
+				lastErr = err.Error()
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(mdnsRetryInterval):
+			}
+			continue
+		}
+		cmd := exec.CommandContext(ctx, publishPath, "-f", name, mdnsServiceType, portText)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
-		err := cmd.Run()
+		err = cmd.Run()
 		if ctx.Err() != nil {
 			return
 		}
@@ -92,9 +111,13 @@ func advertiseLoop(ctx context.Context, name string, port int) {
 }
 
 func discoverPeerAddresses(ctx context.Context, targetName string) ([]string, error) {
+	browsePath, err := findAvahiBinary("avahi-browse")
+	if err != nil {
+		return nil, err
+	}
 	browseCtx, cancel := context.WithTimeout(ctx, mdnsBrowseTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(browseCtx, avahiBrowsePath, "-rptk", mdnsServiceType)
+	cmd := exec.CommandContext(browseCtx, browsePath, "-rptk", mdnsServiceType)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err

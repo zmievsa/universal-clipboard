@@ -142,13 +142,45 @@ func (c wlControl) bind() error {
 	return c.request(wlManager, 1, wlWords(wlDevice, wlSeat), nil)
 }
 
-func dialWayland(ctx context.Context) (wlControl, error) {
+func resolveWaylandSocket() string {
 	path := os.Getenv("WAYLAND_DISPLAY")
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if path != "" {
+		if filepath.IsAbs(path) {
+			return path
+		}
+		return filepath.Join(runtimeDir, path)
+	}
+	if runtimeDir == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(runtimeDir)
+	if err != nil {
+		return ""
+	}
+	var match string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "wayland-") || strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		candidate := filepath.Join(runtimeDir, name)
+		info, err := os.Stat(candidate)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		if match != "" {
+			return ""
+		}
+		match = candidate
+	}
+	return match
+}
+
+func dialWayland(ctx context.Context) (wlControl, error) {
+	path := resolveWaylandSocket()
 	if path == "" {
 		return wlControl{}, os.ErrNotExist
-	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), path)
 	}
 	raw, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", path)
 	if err != nil {

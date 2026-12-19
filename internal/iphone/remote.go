@@ -305,9 +305,13 @@ func remoteWireless(ctx context.Context, id string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	avahiBrowse, err := exec.LookPath("avahi-browse")
+	if err != nil {
+		return nil, errors.New("avahi-browse not found; install avahi and start avahi-daemon")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/usr/bin/avahi-browse", "-rptk", "_remotepairing._tcp")
+	cmd := exec.CommandContext(ctx, avahiBrowse, "-rptk", "_remotepairing._tcp")
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err

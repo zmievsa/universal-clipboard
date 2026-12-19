@@ -36,6 +36,25 @@ type clipboardStore interface {
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if len(os.Args) > 1 {
+		var err error
+		switch os.Args[1] {
+		case "init":
+			err = runInit(os.Args[2:], os.Stdout)
+		case "pair":
+			err = runPair(os.Args[2:], os.Stdin, os.Stdout)
+		case "status":
+			err = runStatus(ctx, os.Args[2:], os.Stdout)
+		default:
+			err = errors.New("usage: deskclip [init | pair | status]")
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	identity, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
 	if err != nil {
 		log.Fatal(err)
@@ -58,8 +77,6 @@ func main() {
 		RootCAs:      roots,
 		ServerName:   "deskclip",
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	var desktop clipboard.Desktop
 	defer desktop.Close()
 	if address := os.Getenv("LISTEN"); address != "" {

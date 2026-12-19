@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -259,5 +260,36 @@ func TestWaylandPublicationCancellationAndRecovery(t *testing.T) {
 		if b, err := io.ReadAll(r); err != nil || string(b) != "paste" {
 			t.Fatalf("paste: %q %v", b, err)
 		}
+	}
+}
+
+func TestResolveWaylandSocket_WhenDisplayUnset_ShouldFindSingleRuntimeSocket(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+
+	sock1 := filepath.Join(dir, "wayland-1")
+	ln1, err := net.Listen("unix", sock1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln1.Close()
+
+	if err := os.WriteFile(sock1+".lock", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveWaylandSocket(); got != sock1 {
+		t.Fatalf("resolveWaylandSocket() = %q, want %q", got, sock1)
+	}
+
+	sock2 := filepath.Join(dir, "wayland-2")
+	ln2, err := net.Listen("unix", sock2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+
+	if got := resolveWaylandSocket(); got != "" {
+		t.Fatalf("resolveWaylandSocket() with two sockets = %q, want empty", got)
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -11,6 +12,8 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -290,5 +293,78 @@ func TestListenAndServe_WhenAuthorizedPeerReconnectsOrUnauthorizedDials_ShouldRe
 	var buf [1]byte
 	if _, err := first.Read(buf[:]); err == nil {
 		t.Fatal("replaced session was not closed")
+	}
+}
+
+func TestInitPairStatus_WhenPairingTwoPeers_ShouldCreateValidMutualTLSConfigs(t *testing.T) {
+	dirA := filepath.Join(t.TempDir(), "deskclip-a")
+	dirB := filepath.Join(t.TempDir(), "deskclip-b")
+
+	var outA bytes.Buffer
+	if err := runInit([]string{"--dir", dirA}, &outA); err != nil {
+		t.Fatalf("init A: %v", err)
+	}
+	if err := runInit([]string{"--dir", dirA}, &outA); err == nil {
+		t.Fatal("expected init without --force to fail when identity exists")
+	}
+	keyInfo, err := os.Stat(filepath.Join(dirA, "key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keyInfo.Mode().Perm() != 0600 {
+		t.Fatalf("key.pem perm = %o, want 0600", keyInfo.Mode().Perm())
+	}
+
+	var outB bytes.Buffer
+	if err := runInit([]string{"--dir", dirB}, &outB); err != nil {
+		t.Fatalf("init B: %v", err)
+	}
+
+	if err := runPair([]string{"--dir", dirA, "--role", "listen", "--peer", "-"}, strings.NewReader("not-a-cert"), &outA); err == nil {
+		t.Fatal("expected invalid peer PEM to be rejected")
+	}
+
+	var pairOutA bytes.Buffer
+	if err := runPair([]string{"--dir", dirA, "--role", "listen", "--peer", filepath.Join(dirB, "cert.pem")}, nil, &pairOutA); err != nil {
+		t.Fatalf("pair A: %v", err)
+	}
+	if !strings.Contains(pairOutA.String(), "connection: LISTEN=:47158") || !strings.Contains(pairOutA.String(), "ufw allow") {
+		t.Fatalf("unexpected listener pair output:\n%s", pairOutA.String())
+	}
+
+	certA, err := os.ReadFile(filepath.Join(dirA, "cert.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pairOutB bytes.Buffer
+	if err := runPair([]string{"--dir", dirB, "--role", "connect", "--peer", "-"}, bytes.NewReader(certA), &pairOutB); err != nil {
+		t.Fatalf("pair B: %v", err)
+	}
+	if !strings.Contains(pairOutB.String(), "connection: CONNECT=mdns") {
+		t.Fatalf("unexpected connector pair output:\n%s", pairOutB.String())
+	}
+
+	idA, err := tls.LoadX509KeyPair(filepath.Join(dirA, "cert.pem"), filepath.Join(dirA, "key.pem"))
+	if err != nil {
+		t.Fatalf("load A keypair: %v", err)
+	}
+	peerB, err := os.ReadFile(filepath.Join(dirB, "peer.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedPeerB, err := parsePeerCertificate(peerB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if serviceName(idA.Certificate[0]) != serviceName(parsedPeerB.Raw) {
+		t.Fatalf("service names mismatch: %s vs %s", serviceName(idA.Certificate[0]), serviceName(parsedPeerB.Raw))
+	}
+
+	var statusOut bytes.Buffer
+	if err := runStatus(t.Context(), []string{"--dir", dirA}, &statusOut); err != nil {
+		t.Fatalf("status A: %v", err)
+	}
+	if !strings.Contains(statusOut.String(), "connection: LISTEN=:47158") || !strings.Contains(statusOut.String(), serviceName(idA.Certificate[0])) {
+		t.Fatalf("unexpected status output:\n%s", statusOut.String())
 	}
 }

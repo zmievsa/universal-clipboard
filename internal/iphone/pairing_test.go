@@ -47,7 +47,7 @@ func TestAwaitTrustDenied(t *testing.T) {
 		var prompt strings.Builder
 		start := time.Now()
 		err := awaitTrust(t.Context(), pairReplies(errDenied), &prompt)
-		if err == nil || !strings.Contains(err.Error(), "UserDeniedPairing") {
+		if err == nil || !strings.Contains(err.Error(), "UserDeniedPairing") || !strings.Contains(err.Error(), "usbreset") {
 			t.Fatalf("err = %v", err)
 		}
 		if prompt.Len() != 0 || time.Since(start) != 0 {

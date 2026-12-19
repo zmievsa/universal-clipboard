@@ -144,6 +144,8 @@ func awaitTrust(ctx context.Context, pair func() error, prompt io.Writer) error 
 				fmt.Fprintln(prompt, "Unlock the iPhone to continue.")
 				locked = true
 			}
+		} else if strings.Contains(err.Error(), "UserDeniedPairing") {
+			return fmt.Errorf("pairing denied (%v). Unplug and reconnect the unlocked iPhone (or run sudo usbreset 05ac:12a8), restart usbmuxd if idevice_id -l is empty, then rerun phoneclip pair and tap Trust", err)
 		} else if !strings.Contains(err.Error(), "PairingDialog") {
 			return fmt.Errorf("pairing failed (%v). Unlock the iPhone and accept the Trust prompt", err)
 		}
