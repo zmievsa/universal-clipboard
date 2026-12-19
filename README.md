@@ -1,6 +1,6 @@
 # Phoneclip
 
-Sync new plain-text copies up to 256 KiB between a Wayland desktop and one trusted iPhone. This fork of [UClip](https://github.com/narasaka/universal-clipboard) has no desktop peers, clipboard server, cloud relay, Tailscale integration, or iPhone app.
+Sync new plain-text copies up to 256 KiB between a Wayland desktop and one trusted iPhone. This fork of [UClip](https://github.com/narasaka/universal-clipboard) needs no cloud relay or iPhone app. An optional separate service pairs two Wayland desktops.
 
 ## Pair over USB
 
@@ -46,3 +46,22 @@ For a live wireless round trip, stop the service and run the following command. 
 ```sh
 PHONECLIP_LIVE=1 PHONECLIP_TEST_COPY=1 go test -count=1 -race -v ./internal/iphone -run TestWirelessPasteboard
 ```
+
+## Pair two Wayland desktops
+
+Deskclip syncs new plain text up to 256 KiB directly over mutual TLS. It runs independently of Phoneclip. Both services skip imports marked with the KDE password hint, so neither forwards the other's imports. Unmarked secrets can sync. Reconnecting skips the existing selection.
+
+On each desktop, build with Go 1.26+ and generate a separate identity once.
+
+```sh
+mkdir -p ~/.local/bin ~/.config/systemd/user
+go build -trimpath -o ~/.local/bin/deskclip ./cmd/deskclip
+install -Dm644 deskclip.service ~/.config/systemd/user/deskclip.service
+mkdir -p -m700 ~/.config/deskclip
+cd ~/.config/deskclip
+openssl req -new -x509 -newkey ed25519 -nodes -days 3650 -subj /CN=deskclip -addext 'subjectAltName=DNS:deskclip' -keyout key.pem -out cert.pem
+```
+
+Exchange only cert.pem over a trusted channel. Save the other desktop's certificate as peer.pem in the same directory. Keep key.pem private. In that directory create a file named connection with one line. Use `LISTEN=100.64.0.1:47158` on one desktop and `CONNECT=100.64.0.1:47158` on the other, replacing the example IP on both with the listener's own Tailscale address.
+
+Run `systemctl --user daemon-reload` and `systemctl --user enable --now deskclip` on each desktop. Check `journalctl --user -u deskclip -n 10` and copy fresh text in each direction. To disconnect, run `systemctl --user disable --now deskclip`.
