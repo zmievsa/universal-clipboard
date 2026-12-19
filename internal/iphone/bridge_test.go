@@ -66,9 +66,15 @@ func TestLiveOnlyTextSync(t *testing.T) {
 		}
 		return reply, nil
 	}
-	err := syncText(ctx, request, events, desktop, 100)
+	var states []bool
+	err := syncText(ctx, request, events, desktop, 100, func(ready bool) {
+		states = append(states, ready)
+	})
 	if err == nil || err.Error() != "iPhone notifications stopped" {
 		t.Fatalf("sync: %v", err)
+	}
+	if len(states) != 2 || !states[0] || states[1] {
+		t.Fatalf("unexpected ready transitions: %v", states)
 	}
 	want := "allPromised SET allPromised allPromised promiseSecondary allPromised allPromised promiseSecondary allPromised allPromised"
 	if strings.Join(calls, " ") != want {
@@ -148,7 +154,7 @@ func TestSyncTextListedAfterRichFormats(t *testing.T) {
 				count := int64(min(len(policies), 2))
 				return snapshot{revision{"board", count}, []any{dict{"types": tc.types, "data": data}}}, nil
 			}
-			err := syncText(ctx, request, events, desktop, 100)
+			err := syncText(ctx, request, events, desktop, 100, nil)
 			if err == nil || err.Error() != "iPhone notifications stopped" {
 				t.Fatalf("sync: %v", err)
 			}

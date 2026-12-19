@@ -1,4 +1,4 @@
-package main
+package desktop
 
 import (
 	"bufio"
@@ -21,13 +21,18 @@ import (
 )
 
 const (
-	mdnsServiceType    = "_deskclip._tcp"
+	MDNSServiceType    = "_deskclip._tcp"
 	mdnsBrowseTimeout  = 8 * time.Second
 	mdnsRetryInterval  = 2 * time.Second
 	minDiscoverableTCP = 1024
 )
 
-func findAvahiBinary(name string) (string, error) {
+type interfaceInfo struct {
+	physical bool
+	addrs    []net.Addr
+}
+
+func FindAvahiBinary(name string) (string, error) {
 	path, err := exec.LookPath(name)
 	if err != nil {
 		return "", fmt.Errorf("%s not found; install avahi and start avahi-daemon", name)
@@ -35,12 +40,7 @@ func findAvahiBinary(name string) (string, error) {
 	return path, nil
 }
 
-type interfaceInfo struct {
-	physical bool
-	addrs    []net.Addr
-}
-
-func parsePeerCertificate(pemBytes []byte) (*x509.Certificate, error) {
+func ParsePeerCertificate(pemBytes []byte) (*x509.Certificate, error) {
 	for len(pemBytes) > 0 {
 		block, rest := pem.Decode(pemBytes)
 		if block == nil {
@@ -54,12 +54,12 @@ func parsePeerCertificate(pemBytes []byte) (*x509.Certificate, error) {
 	return nil, errors.New("invalid peer certificate")
 }
 
-func serviceName(certDER []byte) string {
+func ServiceName(certDER []byte) string {
 	sum := sha256.Sum256(certDER)
 	return fmt.Sprintf("deskclip-%x", sum[:8])
 }
 
-func shouldAdvertise(listenAddr string) bool {
+func ShouldAdvertise(listenAddr string) bool {
 	host, _, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return false
@@ -71,11 +71,11 @@ func shouldAdvertise(listenAddr string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
-func advertiseLoop(ctx context.Context, name string, port int) {
+func AdvertiseLoop(ctx context.Context, name string, port int) {
 	portText := strconv.Itoa(port)
 	var lastErr string
 	for ctx.Err() == nil {
-		publishPath, err := findAvahiBinary("avahi-publish-service")
+		publishPath, err := FindAvahiBinary("avahi-publish-service")
 		if err != nil {
 			if err.Error() != lastErr {
 				log.Printf("mDNS advertise %s: %s", name, err.Error())
@@ -88,7 +88,7 @@ func advertiseLoop(ctx context.Context, name string, port int) {
 			}
 			continue
 		}
-		cmd := exec.CommandContext(ctx, publishPath, "-f", name, mdnsServiceType, portText)
+		cmd := exec.CommandContext(ctx, publishPath, "-f", name, MDNSServiceType, portText)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 		err = cmd.Run()
 		if ctx.Err() != nil {
@@ -110,14 +110,14 @@ func advertiseLoop(ctx context.Context, name string, port int) {
 	}
 }
 
-func discoverPeerAddresses(ctx context.Context, targetName string) ([]string, error) {
-	browsePath, err := findAvahiBinary("avahi-browse")
+func DiscoverPeerAddresses(ctx context.Context, targetName string) ([]string, error) {
+	browsePath, err := FindAvahiBinary("avahi-browse")
 	if err != nil {
 		return nil, err
 	}
 	browseCtx, cancel := context.WithTimeout(ctx, mdnsBrowseTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(browseCtx, browsePath, "-rptk", mdnsServiceType)
+	cmd := exec.CommandContext(browseCtx, browsePath, "-rptk", MDNSServiceType)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -143,7 +143,7 @@ func parseAvahiBrowse(r io.Reader, targetName string, lookup func(string) (inter
 	var ipv6 []string
 	for lines.Scan() {
 		fields := strings.SplitN(lines.Text(), ";", 10)
-		if len(fields) != 10 || fields[0] != "=" || fields[3] != targetName || fields[4] != mdnsServiceType || fields[5] != "local" {
+		if len(fields) != 10 || fields[0] != "=" || fields[3] != targetName || fields[4] != MDNSServiceType || fields[5] != "local" {
 			continue
 		}
 		port, err := strconv.Atoi(fields[8])

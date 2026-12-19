@@ -96,7 +96,10 @@ func TestWirelessPasteboard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := os.ReadFile(dir + "/phoneclip/device")
+	id, err := os.ReadFile(filepath.Join(dir, "uclip", "iphone", "device"))
+	if err != nil {
+		id, err = os.ReadFile(filepath.Join(dir, "phoneclip", "device"))
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

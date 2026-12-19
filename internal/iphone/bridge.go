@@ -20,9 +20,11 @@ type Desktop interface {
 }
 
 func Run(ctx context.Context, id string, wifi bool, desktop Desktop, limit int) error {
-	// A successful mount changes the advertised services. Reopen the
-	// tunnel once, including when running without a service manager.
-	err := runBridge(ctx, id, wifi, desktop, limit, true)
+	return RunWithStatus(ctx, id, wifi, desktop, limit, nil)
+}
+
+func RunWithStatus(ctx context.Context, id string, wifi bool, desktop Desktop, limit int, onReady func(bool)) error {
+	err := runBridge(ctx, id, wifi, desktop, limit, true, onReady)
 	if err != nil {
 		return err
 	}
@@ -30,11 +32,11 @@ func Run(ctx context.Context, id string, wifi bool, desktop Desktop, limit int) 
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(3 * time.Second):
-		return runBridge(ctx, id, wifi, desktop, limit, false)
+		return runBridge(ctx, id, wifi, desktop, limit, false, onReady)
 	}
 }
 
-func runBridge(ctx context.Context, id string, wifi bool, desktop Desktop, limit int, allowMount bool) error {
+func runBridge(ctx context.Context, id string, wifi bool, desktop Desktop, limit int, allowMount bool, onReady func(bool)) error {
 	var proxy net.Conn
 	var device ios.DeviceEntry
 	for waiting := false; ; waiting = true {
@@ -108,7 +110,7 @@ func runBridge(ctx context.Context, id string, wifi bool, desktop Desktop, limit
 	}
 	events := make(chan struct{}, 1)
 	go watchPhone(ctx, notes, events)
-	return syncText(ctx, boardClient(conn, client), events, desktop, limit)
+	return syncText(ctx, boardClient(conn, client), events, desktop, limit, onReady)
 }
 
 func watchPhone(ctx context.Context, notes ios.PlistCodecReadWriter, events chan<- struct{}) {
@@ -130,7 +132,7 @@ func watchPhone(ctx context.Context, notes ios.PlistCodecReadWriter, events chan
 
 // A single loop owns the board. Even if a notification arrives during SET,
 // its revision is recorded before the next PULL can run.
-func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, desktop Desktop, limit int) error {
+func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, desktop Desktop, limit int, onReady func(bool)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	initial, err := request(pull("allPromised"))
@@ -140,6 +142,10 @@ func syncText(ctx context.Context, request requestFunc, events <-chan struct{}, 
 	seen := initial.revision
 	copies := desktop.Watch(ctx)
 	log.Print("Ready for native text copy and paste.")
+	if onReady != nil {
+		onReady(true)
+		defer onReady(false)
+	}
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 	for {

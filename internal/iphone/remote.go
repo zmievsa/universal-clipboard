@@ -40,8 +40,12 @@ func loadEnrollment(id string) (enrollment, error) {
 	if err != nil {
 		return e, err
 	}
-	path := filepath.Join(dir, "phoneclip", "wireless.json")
+	path := filepath.Join(dir, "uclip", "iphone", "wireless.json")
 	info, err := os.Lstat(path)
+	if err != nil {
+		path = filepath.Join(dir, "phoneclip", "wireless.json")
+		info, err = os.Lstat(path)
+	}
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return e, errors.New("missing or insecure wireless enrollment")
 	}

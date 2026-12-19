@@ -42,8 +42,15 @@ async def main():
     if not __debug__:
         raise RuntimeError("Enrollment needs Python validation enabled")
     os.umask(0o077)
-    folder = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "phoneclip"
-    device = (folder / "device").read_text().strip()
+    config_root = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    folder = config_root / "uclip" / "iphone"
+    device_file = folder / "device"
+    if not device_file.exists():
+        legacy = config_root / "phoneclip" / "device"
+        if legacy.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            device_file.write_text(legacy.read_text().strip())
+    device = device_file.read_text().strip()
     async with await create_using_usbmux(
         serial=device, connection_type="USB", autopair=False, usbmux_address="/var/run/usbmuxd"
     ) as phone:
@@ -55,6 +62,7 @@ async def main():
         finally:
             await service.close()
     data["device"] = device
+    folder.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as f:
         json.dump(data, f, default=lambda b: base64.b64encode(b).decode())
     os.replace(f.name, folder / "wireless.json")
