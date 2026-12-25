@@ -130,8 +130,8 @@ func InitIdentity(dir string, force bool, out io.Writer) error {
 }
 
 func PairPeer(dir string, role hub.Role, peerSource, addr string, in io.Reader, out io.Writer) error {
-	if role != hub.RoleListen && role != hub.RoleConnect {
-		return errors.New("set --role listen or --role connect")
+	if role != hub.RoleListen && role != hub.RoleConnect && role != hub.RolePeer {
+		return errors.New("set --role listen, --role connect, or --role peer")
 	}
 	if peerSource == "" {
 		return errors.New("set --peer to the peer certificate path or - for stdin")
@@ -152,14 +152,18 @@ func PairPeer(dir string, role hub.Role, peerSource, addr string, in io.Reader, 
 	}
 	value := addr
 	var line string
-	if role == hub.RoleListen {
+	if role == hub.RoleListen || role == hub.RolePeer {
 		if value == "" {
 			value = DefaultListenAddr
 		}
 		if _, _, err := net.SplitHostPort(value); err != nil {
 			return fmt.Errorf("invalid listen address %q: %w", value, err)
 		}
-		line = "LISTEN=" + value
+		if role == hub.RolePeer {
+			line = "PEER=" + value
+		} else {
+			line = "LISTEN=" + value
+		}
 	} else {
 		if value == "" {
 			value = DefaultConnectAddr
@@ -184,7 +188,7 @@ func PairPeer(dir string, role hub.Role, peerSource, addr string, in io.Reader, 
 		fmt.Fprintf(out, "dir: %s\n", dir)
 		fmt.Fprintf(out, "connection: %s\n", line)
 		fmt.Fprintf(out, "peer_service: %s\n", ServiceName(peerCert.Raw))
-		if role == hub.RoleListen && ShouldAdvertise(value) {
+		if (role == hub.RoleListen || role == hub.RolePeer) && ShouldAdvertise(value) {
 			_, port, _ := net.SplitHostPort(value)
 			fmt.Fprintf(out, "firewall: allow TCP port %s from your LAN (e.g. for s in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7 fe80::/10; do sudo ufw allow in from $s to any port %s proto tcp comment 'uclip lan'; done)\n", port, port)
 		}
@@ -211,11 +215,14 @@ func ParseConnectionFile(path string) (hub.Role, string, error) {
 		if v, ok := strings.CutPrefix(line, "CONNECT="); ok && v != "" {
 			return hub.RoleConnect, strings.TrimSpace(v), nil
 		}
+		if v, ok := strings.CutPrefix(line, "PEER="); ok && v != "" {
+			return hub.RolePeer, strings.TrimSpace(v), nil
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return hub.RoleNone, "", err
 	}
-	return hub.RoleNone, "", errors.New("connection file must set LISTEN or CONNECT")
+	return hub.RoleNone, "", errors.New("connection file must set LISTEN, CONNECT, or PEER")
 }
 
 func AddPeer(dir, peerSource string, in io.Reader, out io.Writer) error {
@@ -263,17 +270,28 @@ func LoadConfig(dir string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	localID := ServiceName(identity.Certificate[0])
 	roots := x509.NewCertPool()
 	seen := make(map[string]struct{}, len(certs))
 	peerIDs := make([]string, 0, len(certs))
+	var firstCert *x509.Certificate
 	for _, cert := range certs {
 		id := ServiceName(cert.Raw)
+		if id == localID {
+			continue
+		}
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
 		roots.AddCert(cert)
 		peerIDs = append(peerIDs, id)
+		if firstCert == nil {
+			firstCert = cert
+		}
+	}
+	if len(peerIDs) == 0 {
+		return nil, os.ErrNotExist
 	}
 	role, addr, err := ParseConnectionFile(filepath.Join(dir, "connection"))
 	if err != nil {
@@ -284,9 +302,9 @@ func LoadConfig(dir string) (*Config, error) {
 		Role:      role,
 		Address:   addr,
 		Identity:  identity,
-		PeerCert:  certs[0],
+		PeerCert:  firstCert,
 		Roots:     roots,
-		ServiceID: ServiceName(identity.Certificate[0]),
+		ServiceID: localID,
 		PeerID:    peerIDs[0],
 		PeerIDs:   peerIDs,
 	}, nil

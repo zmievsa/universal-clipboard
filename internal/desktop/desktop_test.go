@@ -487,3 +487,172 @@ func TestMultiPeerBroadcast_WhenTwoCompanionsConnect_ShouldRelayAcrossAllThreeWi
 	expectBoardWrite(t, board1, "from-hub")
 	expectBoardWrite(t, board2, "from-hub")
 }
+
+func TestParseAvahiBrowsePeers_WhenMixedListenAndPeerTXT_ShouldSeparatePeersAndRespectDialOrder(t *testing.T) {
+	hubID := "deskclip-00b96bd0914bee5f"
+	m3ID := "deskclip-6e30e659e05310c9"
+	dellID := "deskclip-7d2d56e4f23d40ec"
+	input := strings.Join([]string{
+		"=;wlan0;IPv4;" + hubID + ";_deskclip._tcp;local;zephyrus.local;192.168.1.112;47158;",
+		"=;wlan0;IPv4;" + m3ID + ";_deskclip._tcp;local;m3.local;192.168.1.149;47158;\"role=peer\"",
+		"=;wlan0;IPv4;" + dellID + ";_deskclip._tcp;local;dell.local;192.168.1.121;47158;\"role=peer\"",
+	}, "\n")
+	ifaces := map[string]interfaceInfo{
+		"wlan0": {
+			physical: true,
+			addrs:    []net.Addr{mustCIDR(t, "192.168.1.99/24")},
+		},
+	}
+	got := parseAvahiBrowsePeers(strings.NewReader(input), []string{hubID, m3ID, dellID}, func(name string) (interfaceInfo, bool) {
+		info, ok := ifaces[name]
+		return info, ok
+	})
+	if len(got) != 3 {
+		t.Fatalf("got %d peers (%+v), want 3", len(got), got)
+	}
+	if got[0].ServiceID != hubID || got[0].IsPeer {
+		t.Fatalf("hub peer = %+v, want IsPeer=false", got[0])
+	}
+	if got[1].ServiceID != m3ID || !got[1].IsPeer {
+		t.Fatalf("m3 peer = %+v, want IsPeer=true", got[1])
+	}
+	if !ShouldDialPeer(dellID, got[0]) {
+		t.Fatal("higher-ID peer must still dial a listen-only hub")
+	}
+	if ShouldDialPeer(dellID, got[1]) {
+		t.Fatal("higher-ID peer must not dial a lower-ID peer")
+	}
+	if !ShouldDialPeer(m3ID, got[2]) {
+		t.Fatal("lower-ID peer must dial a higher-ID peer")
+	}
+}
+
+func TestPeerMesh_WhenTwoPeersConnectDirectAndToHub_ShouldSyncWithoutLoops(t *testing.T) {
+	dirHub := filepath.Join(t.TempDir(), "hub")
+	dirA := filepath.Join(t.TempDir(), "peerA")
+	dirB := filepath.Join(t.TempDir(), "peerB")
+	for _, d := range []string{dirHub, dirA, dirB} {
+		if err := InitIdentity(d, false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := PairPeer(dirHub, hub.RoleListen, filepath.Join(dirA, "cert.pem"), "127.0.0.1:0", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddPeer(dirHub, filepath.Join(dirB, "cert.pem"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := PairPeer(dirA, hub.RolePeer, filepath.Join(dirHub, "cert.pem"), "127.0.0.1:0", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddPeer(dirA, filepath.Join(dirB, "cert.pem"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddPeer(dirA, filepath.Join(dirA, "cert.pem"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := PairPeer(dirB, hub.RolePeer, filepath.Join(dirHub, "cert.pem"), "127.0.0.1:0", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddPeer(dirB, filepath.Join(dirA, "cert.pem"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfgHub, err := LoadConfig(dirHub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgA, err := LoadConfig(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgA.PeerIDs) != 2 {
+		t.Fatalf("self cert not filtered from PeerIDs: %v", cfgA.PeerIDs)
+	}
+	cfgB, err := LoadConfig(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	boardHub, boardA, boardB := newStubBoard(), newStubBoard(), newStubBoard()
+	hHub := hub.New(boardHub, hub.Config{DesktopRole: hub.RoleListen, DesktopID: cfgHub.ServiceID}, 1)
+	hA := hub.New(boardA, hub.Config{PhoneConfigured: true, DesktopRole: hub.RolePeer, DesktopID: cfgA.ServiceID}, 2)
+	hB := hub.New(boardB, hub.Config{PhoneConfigured: true, DesktopRole: hub.RolePeer, DesktopID: cfgB.ServiceID}, 3)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go hHub.RunWayland(ctx)
+	go hA.RunWayland(ctx)
+	go hB.RunWayland(ctx)
+
+	lnB, err := tls.Listen("tcp", "127.0.0.1:0", ServerTLSConfig(cfgB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneB := make(chan error, 1)
+	go func() { doneB <- ListenAndServe(ctx, lnB, hB, 256<<10) }()
+	defer func() {
+		cancel()
+		<-doneB
+	}()
+
+	directConn, err := DialPeer(ctx, lnB.Addr().String(), 2*time.Second, ClientTLSConfig(cfgA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ServeConn(ctx, directConn, hA, 256<<10)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hA.HasDesktopPeer(cfgB.ServiceID) && hB.HasDesktopPeer(cfgA.ServiceID) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !hA.HasDesktopPeer(cfgB.ServiceID) || !hB.HasDesktopPeer(cfgA.ServiceID) {
+		t.Fatal("direct cafe peers did not connect without hub")
+	}
+
+	hA.Publish(hub.OriginWayland, "cafe-copy-a")
+	expectBoardWrite(t, boardB, "cafe-copy-a")
+	hB.Publish(hub.OriginWayland, "cafe-copy-b")
+	expectBoardWrite(t, boardA, "cafe-copy-b")
+
+	lnHub, err := tls.Listen("tcp", "127.0.0.1:0", ServerTLSConfig(cfgHub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneHub := make(chan error, 1)
+	go func() { doneHub <- ListenAndServe(ctx, lnHub, hHub, 256<<10) }()
+	defer func() {
+		cancel()
+		<-doneHub
+	}()
+
+	connAH, err := DialPeer(ctx, lnHub.Addr().String(), 2*time.Second, ClientTLSConfig(cfgA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ServeConn(ctx, connAH, hA, 256<<10)
+	connBH, err := DialPeer(ctx, lnHub.Addr().String(), 2*time.Second, ClientTLSConfig(cfgB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ServeConn(ctx, connBH, hB, 256<<10)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hHub.HasDesktopPeer(cfgA.ServiceID) && hHub.HasDesktopPeer(cfgB.ServiceID) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	hA.Publish(hub.OriginWayland, "triangle-copy")
+	expectBoardWrite(t, boardHub, "triangle-copy")
+	expectBoardWrite(t, boardB, "triangle-copy")
+	select {
+	case echoed := <-boardA.written:
+		t.Fatalf("peerA received looped echo: %q", echoed)
+	case <-time.After(200 * time.Millisecond):
+	}
+}

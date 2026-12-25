@@ -60,6 +60,8 @@ systemctl --user enable --now uclip.service
 systemctl --user enable --now uclip.service
 ```
 
+For hub-less peer-to-peer mesh across three or more machines (so any subset syncs on a cafe LAN or hotspot even when the main listener is absent), pair each peer with `--role peer`, add additional trusted peer certificates with `uclip desktop add-peer --peer /path/to/other-cert.pem`, and allow TCP port 47158 from the LAN.
+
 To pin a fixed address instead of mDNS (for example over Tailscale), pass `--addr 100.64.0.1:47158` to `uclip desktop pair` on both machines.
 
 ## Status & transport control

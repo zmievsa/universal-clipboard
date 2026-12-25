@@ -60,6 +60,10 @@ func ClientTLSConfig(cfg *Config) *tls.Config {
 	}
 }
 
+func ShouldDialPeer(localID string, peer DiscoveredPeer) bool {
+	return !peer.IsPeer || localID < peer.ServiceID
+}
+
 func Run(ctx context.Context, cfg *Config, h *hub.Hub, limit int) error {
 	if cfg.Role == hub.RoleListen {
 		listener, err := tls.Listen("tcp", cfg.Address, ServerTLSConfig(cfg))
@@ -78,9 +82,37 @@ func Run(ctx context.Context, cfg *Config, h *hub.Hub, limit int) error {
 		log.Print("Waiting for desktop peer")
 		return ListenAndServe(ctx, listener, h, limit)
 	}
+	if cfg.Role == hub.RolePeer {
+		listener, err := tls.Listen("tcp", cfg.Address, ServerTLSConfig(cfg))
+		if err != nil {
+			h.SetDesktopConnected(false, false, "", "error", err.Error())
+			return err
+		}
+		defer listener.Close()
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if ShouldAdvertise(cfg.Address) {
+			if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+				log.Printf("Advertising %s on port %d (%s)", cfg.ServiceID, tcpAddr.Port, PeerRoleTXT)
+				go AdvertiseLoop(runCtx, cfg.ServiceID, tcpAddr.Port, PeerRoleTXT)
+			}
+		}
+		h.SetDesktopIdle("waiting", "peer mesh on "+cfg.Address)
+		log.Printf("Starting desktop peer mesh on %s", cfg.Address)
+		var dialLoopWG sync.WaitGroup
+		dialLoopWG.Add(1)
+		go func() {
+			defer dialLoopWG.Done()
+			connectPeersMDNS(runCtx, cfg, ClientTLSConfig(cfg), h, limit)
+		}()
+		err = ListenAndServe(runCtx, listener, h, limit)
+		cancel()
+		dialLoopWG.Wait()
+		return err
+	}
 	tlsCfg := ClientTLSConfig(cfg)
 	if cfg.Address == "mdns" {
-		connectMDNS(ctx, cfg.PeerID, tlsCfg, h, limit)
+		connectMDNS(ctx, cfg.PeerIDs, tlsCfg, h, limit)
 		return ctx.Err()
 	}
 	connectStatic(ctx, cfg.Address, tlsCfg, h, limit)
@@ -198,10 +230,69 @@ func ListenAndServe(ctx context.Context, listener net.Listener, h *hub.Hub, limi
 	return acceptErr
 }
 
-func connectMDNS(ctx context.Context, targetName string, config *tls.Config, h *hub.Hub, limit int) {
+func connectPeersMDNS(ctx context.Context, cfg *Config, tlsCfg *tls.Config, h *hub.Hub, limit int) {
+	var mu sync.Mutex
+	active := make(map[string]struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	var lastErr string
 	for ctx.Err() == nil {
-		addrs, err := DiscoverPeerAddresses(ctx, targetName)
+		peers, err := DiscoverPeers(ctx, cfg.PeerIDs)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err.Error() != lastErr {
+				log.Print(err)
+				lastErr = err.Error()
+				h.SetDesktopIdle("waiting", lastErr)
+			}
+			sleepContext(ctx, retryDelay)
+			continue
+		}
+		lastErr = ""
+		for _, peer := range peers {
+			if !ShouldDialPeer(cfg.ServiceID, peer) || h.HasDesktopPeer(peer.ServiceID) {
+				continue
+			}
+			mu.Lock()
+			_, busy := active[peer.ServiceID]
+			if !busy {
+				active[peer.ServiceID] = struct{}{}
+			}
+			mu.Unlock()
+			if busy {
+				continue
+			}
+			wg.Add(1)
+			go func(dp DiscoveredPeer) {
+				defer wg.Done()
+				defer func() {
+					mu.Lock()
+					delete(active, dp.ServiceID)
+					mu.Unlock()
+				}()
+				for _, addr := range dp.Addrs {
+					if ctx.Err() != nil {
+						return
+					}
+					conn, dialErr := DialPeer(ctx, addr, dialTimeout, tlsCfg)
+					if dialErr != nil {
+						continue
+					}
+					ServeConn(ctx, conn, h, limit)
+					return
+				}
+			}(peer)
+		}
+		sleepContext(ctx, retryDelay)
+	}
+}
+
+func connectMDNS(ctx context.Context, targetNames []string, config *tls.Config, h *hub.Hub, limit int) {
+	var lastErr string
+	for ctx.Err() == nil {
+		peers, err := DiscoverPeers(ctx, targetNames)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -215,19 +306,24 @@ func connectMDNS(ctx context.Context, targetName string, config *tls.Config, h *
 			continue
 		}
 		connected := false
-		for _, addr := range addrs {
-			if ctx.Err() != nil {
-				return
+		for _, peer := range peers {
+			for _, addr := range peer.Addrs {
+				if ctx.Err() != nil {
+					return
+				}
+				conn, dialErr := DialPeer(ctx, addr, dialTimeout, config)
+				if dialErr != nil {
+					err = dialErr
+					continue
+				}
+				lastErr = ""
+				connected = true
+				ServeConn(ctx, conn, h, limit)
+				break
 			}
-			conn, dialErr := DialPeer(ctx, addr, dialTimeout, config)
-			if dialErr != nil {
-				err = dialErr
-				continue
+			if connected {
+				break
 			}
-			lastErr = ""
-			connected = true
-			ServeConn(ctx, conn, h, limit)
-			break
 		}
 		if !connected {
 			if err != nil && err.Error() != lastErr {

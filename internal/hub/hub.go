@@ -24,6 +24,7 @@ const (
 	RoleNone    Role = ""
 	RoleListen  Role = "listen"
 	RoleConnect Role = "connect"
+	RolePeer    Role = "peer"
 )
 
 type Desktop interface {
@@ -106,6 +107,7 @@ type Config struct {
 	PhoneConfigured bool
 	PhoneDisabled   bool
 	DesktopRole     Role
+	DesktopID       string
 	DesktopDisabled bool
 	OnStatus        func(Snapshot)
 }
@@ -151,6 +153,7 @@ type Hub struct {
 	phoneConfigured  bool
 	phoneDisabled    bool
 	desktopRole      Role
+	desktopID        string
 	desktopDisabled  bool
 	desktopConnected bool
 	desktopV2        bool
@@ -190,6 +193,7 @@ func New(desktop Desktop, cfg Config, pid int) *Hub {
 		phoneConfigured: cfg.PhoneConfigured && !cfg.PhoneDisabled,
 		phoneDisabled:   cfg.PhoneDisabled,
 		desktopRole:     cfg.DesktopRole,
+		desktopID:       cfg.DesktopID,
 		desktopDisabled: cfg.DesktopDisabled,
 		peers:           make(map[string]*DesktopPeer),
 		iphoneSnap:      TransportSnapshot{State: iphoneState},
@@ -261,6 +265,7 @@ func (h *Hub) publishWithSender(senderID string, origin Origin, text string) {
 	h.mu.Lock()
 	desktopConnected := h.desktopConnected
 	desktopV2 := h.desktopV2
+	relayDesktop := h.desktopRole == RoleListen
 	canForwardToPhone := h.shouldRunPhoneLocked() && h.localPhoneReady
 	targets := make([]*DesktopPeer, 0, len(h.peers))
 	for _, p := range h.peers {
@@ -295,13 +300,13 @@ func (h *Hub) publishWithSender(senderID string, origin Origin, text string) {
 		if canForwardToPhone {
 			h.phoneOut.Push(OutboundItem{Text: text})
 		}
-		if senderID != "" {
+		if senderID != "" && relayDesktop {
 			for _, p := range targets {
 				p.outbound.Push(OutboundItem{Text: text, FromPhone: false})
 			}
 		}
 	case OriginDesktopFromPhone:
-		if senderID != "" {
+		if senderID != "" && relayDesktop {
 			for _, p := range targets {
 				if p.v2 {
 					p.outbound.Push(OutboundItem{Text: text, FromPhone: true})
@@ -340,7 +345,37 @@ func (h *Hub) shouldRunPhoneLocked() bool {
 	if h.desktopRole == RoleConnect && h.desktopConnected && h.desktopV2 && h.peerPhoneReady {
 		return false
 	}
+	if h.desktopRole == RolePeer && h.desktopConnected && h.desktopV2 && h.peerPhoneReady {
+		if !h.localPhoneReady {
+			return false
+		}
+		for _, p := range h.peers {
+			if p.v2 && p.phoneReady && (h.desktopID == "" || p.id < h.desktopID) {
+				return false
+			}
+		}
+	}
 	return true
+}
+
+func (h *Hub) HasDesktopPeer(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.peers[id] != nil
+}
+
+func (h *Hub) SetDesktopIdle(state, detail string) {
+	h.mu.Lock()
+	if len(h.peers) > 0 {
+		h.mu.Unlock()
+		return
+	}
+	h.desktopSnap = TransportSnapshot{State: state, Detail: detail}
+	snap, cb := h.snapshotLocked(), h.onStatus
+	h.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
 }
 
 func (h *Hub) LocalPhoneReady() bool {

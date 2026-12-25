@@ -174,3 +174,42 @@ func TestOutboundQueue_WhenStalledOrDisconnected_ShouldKeepLatestAndClearOnDisco
 		t.Fatal("pending desktop copy survived disconnect")
 	}
 }
+
+func TestHubPeerFailover_WhenTwoPeersConnectWithoutHub_ShouldElectSinglePhoneBridgeAndFailOver(t *testing.T) {
+	boardLow := newStubDesktop()
+	boardHigh := newStubDesktop()
+	low := New(boardLow, Config{PhoneConfigured: true, DesktopRole: RolePeer, DesktopID: "deskclip-1111111111111111"}, 1)
+	high := New(boardHigh, Config{PhoneConfigured: true, DesktopRole: RolePeer, DesktopID: "deskclip-9999999999999999"}, 2)
+
+	low.SetLocalPhoneReady(true, "connected", "")
+	high.SetLocalPhoneReady(true, "connected", "")
+
+	peerOnLow := low.AttachDesktopPeer("deskclip-9999999999999999", true, "192.168.1.20:47158")
+	peerOnHigh := high.AttachDesktopPeer("deskclip-1111111111111111", true, "192.168.1.10:47158")
+	peerOnLow.SetPhoneReady(true)
+	peerOnHigh.SetPhoneReady(true)
+
+	if !low.ShouldRunPhone() {
+		t.Fatal("lower-ID peer should keep phone bridge on tie")
+	}
+	if high.ShouldRunPhone() {
+		t.Fatal("higher-ID peer should stand down on tie")
+	}
+
+	low.SetLocalPhoneReady(false, "waiting", "")
+	peerOnHigh.SetPhoneReady(false)
+	if !high.ShouldRunPhone() {
+		t.Fatal("higher-ID peer should take over when lower-ID peer loses phone")
+	}
+
+	high.SetLocalPhoneReady(true, "connected", "")
+	peerOnLow.SetPhoneReady(true)
+	if low.ShouldRunPhone() {
+		t.Fatal("idle peer should stand down when connected peer already bridges phone")
+	}
+
+	peerOnLow.Detach("waiting", "")
+	if !low.ShouldRunPhone() {
+		t.Fatal("disconnected peer should resume phone bridge")
+	}
+}

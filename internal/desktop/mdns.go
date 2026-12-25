@@ -22,10 +22,17 @@ import (
 
 const (
 	MDNSServiceType    = "_deskclip._tcp"
+	PeerRoleTXT        = "role=peer"
 	mdnsBrowseTimeout  = 8 * time.Second
 	mdnsRetryInterval  = 2 * time.Second
 	minDiscoverableTCP = 1024
 )
+
+type DiscoveredPeer struct {
+	ServiceID string
+	Addrs     []string
+	IsPeer    bool
+}
 
 type interfaceInfo struct {
 	physical bool
@@ -87,7 +94,7 @@ func ShouldAdvertise(listenAddr string) bool {
 	return ip != nil && ip.IsUnspecified()
 }
 
-func AdvertiseLoop(ctx context.Context, name string, port int) {
+func AdvertiseLoop(ctx context.Context, name string, port int, txt ...string) {
 	portText := strconv.Itoa(port)
 	var lastErr string
 	for ctx.Err() == nil {
@@ -104,7 +111,8 @@ func AdvertiseLoop(ctx context.Context, name string, port int) {
 			}
 			continue
 		}
-		cmd := exec.CommandContext(ctx, publishPath, "-f", name, MDNSServiceType, portText)
+		args := append([]string{"-f", name, MDNSServiceType, portText}, txt...)
+		cmd := exec.CommandContext(ctx, publishPath, args...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 		err = cmd.Run()
 		if ctx.Err() != nil {
@@ -126,7 +134,7 @@ func AdvertiseLoop(ctx context.Context, name string, port int) {
 	}
 }
 
-func DiscoverPeerAddresses(ctx context.Context, targetName string) ([]string, error) {
+func DiscoverPeers(ctx context.Context, targetNames []string) ([]DiscoveredPeer, error) {
 	browsePath, err := FindAvahiBinary("avahi-browse")
 	if err != nil {
 		return nil, err
@@ -141,10 +149,10 @@ func DiscoverPeerAddresses(ctx context.Context, targetName string) ([]string, er
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	addrs := parseAvahiBrowse(pipe, targetName, systemInterfaceLookup)
+	peers := parseAvahiBrowsePeers(pipe, targetNames, systemInterfaceLookup)
 	waitErr := cmd.Wait()
-	if len(addrs) > 0 {
-		return addrs, nil
+	if len(peers) > 0 {
+		return peers, nil
 	}
 	if waitErr != nil && browseCtx.Err() == nil {
 		return nil, waitErr
@@ -152,14 +160,44 @@ func DiscoverPeerAddresses(ctx context.Context, targetName string) ([]string, er
 	return nil, errors.New("no paired peer found via mDNS")
 }
 
+func DiscoverPeerAddresses(ctx context.Context, targetName string) ([]string, error) {
+	peers, err := DiscoverPeers(ctx, []string{targetName})
+	if err != nil {
+		return nil, err
+	}
+	return peers[0].Addrs, nil
+}
+
 func parseAvahiBrowse(r io.Reader, targetName string, lookup func(string) (interfaceInfo, bool)) []string {
+	peers := parseAvahiBrowsePeers(r, []string{targetName}, lookup)
+	if len(peers) == 0 {
+		return nil
+	}
+	return peers[0].Addrs
+}
+
+func parseAvahiBrowsePeers(r io.Reader, targetNames []string, lookup func(string) (interfaceInfo, bool)) []DiscoveredPeer {
+	targets := make(map[string]struct{}, len(targetNames))
+	for _, name := range targetNames {
+		if name != "" {
+			targets[name] = struct{}{}
+		}
+	}
+	type peerAccum struct {
+		ipv4   []string
+		ipv6   []string
+		seen   map[string]struct{}
+		isPeer bool
+	}
+	accums := make(map[string]*peerAccum)
 	lines := bufio.NewScanner(io.LimitReader(r, 1<<20))
-	seen := make(map[string]struct{})
-	var ipv4 []string
-	var ipv6 []string
 	for lines.Scan() {
 		fields := strings.SplitN(lines.Text(), ";", 10)
-		if len(fields) != 10 || fields[0] != "=" || fields[3] != targetName || fields[4] != MDNSServiceType || fields[5] != "local" {
+		if len(fields) != 10 || fields[0] != "=" || fields[4] != MDNSServiceType || fields[5] != "local" {
+			continue
+		}
+		name := fields[3]
+		if _, ok := targets[name]; !ok {
 			continue
 		}
 		port, err := strconv.Atoi(fields[8])
@@ -178,18 +216,56 @@ func parseAvahiBrowse(r io.Reader, targetName string, lookup func(string) (inter
 		if host == "" {
 			continue
 		}
+		acc := accums[name]
+		if acc == nil {
+			acc = &peerAccum{seen: make(map[string]struct{})}
+			accums[name] = acc
+		}
+		if hasTXTToken(fields[9], PeerRoleTXT) {
+			acc.isPeer = true
+		}
 		addr := net.JoinHostPort(host, strconv.Itoa(port))
-		if _, dup := seen[addr]; dup {
+		if _, dup := acc.seen[addr]; dup {
 			continue
 		}
-		seen[addr] = struct{}{}
+		acc.seen[addr] = struct{}{}
 		if ip.To4() != nil {
-			ipv4 = append(ipv4, addr)
+			acc.ipv4 = append(acc.ipv4, addr)
 		} else {
-			ipv6 = append(ipv6, addr)
+			acc.ipv6 = append(acc.ipv6, addr)
 		}
 	}
-	return append(ipv4, ipv6...)
+	var out []DiscoveredPeer
+	seenTarget := make(map[string]struct{}, len(targetNames))
+	for _, name := range targetNames {
+		if _, dup := seenTarget[name]; dup {
+			continue
+		}
+		seenTarget[name] = struct{}{}
+		acc := accums[name]
+		if acc == nil {
+			continue
+		}
+		addrs := append(acc.ipv4, acc.ipv6...)
+		if len(addrs) == 0 {
+			continue
+		}
+		out = append(out, DiscoveredPeer{
+			ServiceID: name,
+			Addrs:     addrs,
+			IsPeer:    acc.isPeer,
+		})
+	}
+	return out
+}
+
+func hasTXTToken(raw, want string) bool {
+	for _, field := range strings.Fields(raw) {
+		if strings.Trim(field, "\"") == want {
+			return true
+		}
+	}
+	return false
 }
 
 func systemInterfaceLookup(name string) (interfaceInfo, bool) {

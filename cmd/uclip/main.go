@@ -107,7 +107,7 @@ func runDesktopCommand(defaultDir string, args []string, in io.Reader, out io.Wr
 		peer := fs.String("peer", "", "")
 		addr := fs.String("addr", "", "")
 		if err := fs.Parse(args[1:]); err != nil {
-			return errors.New("usage: uclip desktop pair --role listen|connect --peer CERT_PATH|- [--addr ADDR] [--dir PATH]")
+			return errors.New("usage: uclip desktop pair --role listen|connect|peer --peer CERT_PATH|- [--addr ADDR] [--dir PATH]")
 		}
 		return desktop.PairPeer(*dir, hub.Role(*role), *peer, *addr, in, out)
 	case "add-peer":
@@ -213,14 +213,17 @@ func runDaemon(ctx context.Context, paths configPaths, args []string) error {
 	defer board.Close()
 
 	role := hub.RoleNone
+	desktopID := ""
 	if deskCfg != nil {
 		role = deskCfg.Role
+		desktopID = deskCfg.ServiceID
 	}
 	h := hub.New(&board, hub.Config{
 		Limit:           clipboardLimit,
 		PhoneConfigured: phoneConfigured,
 		PhoneDisabled:   phoneDisabled,
 		DesktopRole:     role,
+		DesktopID:       desktopID,
 		DesktopDisabled: desktopDisabled,
 		OnStatus: func(snap hub.Snapshot) {
 			writeStatusSnapshot(paths.statusFile, snap)
@@ -411,9 +414,13 @@ func runStatus(ctx context.Context, paths configPaths, out io.Writer) error {
 	}
 	fmt.Fprintln(out)
 
-	if deskCfg != nil && deskCfg.Role == hub.RoleConnect && deskCfg.Address == "mdns" && (!live || snap.Desktop.State != "connected") {
-		if addrs, err := desktop.DiscoverPeerAddresses(ctx, deskCfg.PeerID); err == nil {
-			fmt.Fprintf(out, "mdns_discovered: %s\n", strings.Join(addrs, ", "))
+	if deskCfg != nil && (deskCfg.Role == hub.RolePeer || (deskCfg.Role == hub.RoleConnect && deskCfg.Address == "mdns")) && (!live || snap.Desktop.State != "connected") {
+		if peers, err := desktop.DiscoverPeers(ctx, deskCfg.PeerIDs); err == nil {
+			var found []string
+			for _, p := range peers {
+				found = append(found, fmt.Sprintf("%s=%s", p.ServiceID, strings.Join(p.Addrs, ",")))
+			}
+			fmt.Fprintf(out, "mdns_discovered: %s\n", strings.Join(found, "; "))
 		} else {
 			fmt.Fprintf(out, "mdns_discovered: none (%v)\n", err)
 		}
