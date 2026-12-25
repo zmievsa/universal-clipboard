@@ -87,6 +87,20 @@ func Run(ctx context.Context, cfg *Config, h *hub.Hub, limit int) error {
 	return ctx.Err()
 }
 
+func peerServiceID(conn *tls.Conn) string {
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) > 0 {
+		return ServiceName(state.PeerCertificates[0].Raw)
+	}
+	return conn.RemoteAddr().String()
+}
+
+type activePeerSession struct {
+	cancel context.CancelFunc
+	conn   *tls.Conn
+	done   chan struct{}
+}
+
 func ListenAndServe(ctx context.Context, listener net.Listener, h *hub.Hub, limit int) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -98,32 +112,36 @@ func ListenAndServe(ctx context.Context, listener net.Listener, h *hub.Hub, limi
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
-		var activeCancel context.CancelFunc
-		var activeConn *tls.Conn
-		var activeDone chan struct{}
-		stopActive := func() {
-			if activeCancel == nil {
+		active := make(map[string]*activePeerSession)
+		stopSession := func(id string) {
+			sess := active[id]
+			if sess == nil {
 				return
 			}
-			activeCancel()
-			activeConn.Close()
-			<-activeDone
-			activeCancel = nil
-			activeConn = nil
-			activeDone = nil
+			delete(active, id)
+			sess.cancel()
+			sess.conn.Close()
+			<-sess.done
 		}
-		defer stopActive()
+		defer func() {
+			for id := range active {
+				stopSession(id)
+			}
+		}()
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case next := <-authed:
-				stopActive()
+				peerID := peerServiceID(next)
+				stopSession(peerID)
 				sessionCtx, sessionCancel := context.WithCancel(runCtx)
 				done := make(chan struct{})
-				activeCancel = sessionCancel
-				activeConn = next
-				activeDone = done
+				active[peerID] = &activePeerSession{
+					cancel: sessionCancel,
+					conn:   next,
+					done:   done,
+				}
 				go func(c *tls.Conn) {
 					defer close(done)
 					ServeConn(sessionCtx, c, h, limit)
@@ -290,13 +308,13 @@ func ServeConn(ctx context.Context, conn *tls.Conn, h *hub.Hub, limit int) {
 	if v2 {
 		protoLabel = ProtoV2
 	}
+	peerID := peerServiceID(conn)
 	remoteAddr := conn.RemoteAddr().String()
-	log.Printf("Connected to paired desktop (%s, %s)", remoteAddr, protoLabel)
-	h.DesktopOutbound().Clear()
-	h.SetDesktopConnected(true, v2, remoteAddr, "connected", "")
+	log.Printf("Connected to paired desktop (%s, %s, %s)", peerID, remoteAddr, protoLabel)
+	peer := h.AttachDesktopPeer(peerID, v2, remoteAddr)
 	defer func() {
-		h.SetDesktopConnected(false, false, "", "waiting", "")
-		log.Print("Desktop disconnected")
+		peer.Detach("waiting", "")
+		log.Printf("Desktop disconnected (%s)", peerID)
 	}()
 	if v2 {
 		if err := writeV2BridgeState(conn, h.LocalPhoneReady()); err != nil {
@@ -322,8 +340,8 @@ func ServeConn(ctx context.Context, conn *tls.Conn, h *hub.Hub, limit int) {
 			}
 		}
 	}()
-	outbound := h.DesktopOutbound()
-	bridgeNotify := h.BridgeStateNotify()
+	outbound := peer.Outbound()
+	bridgeNotify := peer.BridgeStateNotify()
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -336,12 +354,12 @@ func ServeConn(ctx context.Context, conn *tls.Conn, h *hub.Hub, limit int) {
 			}
 			switch frame.kind {
 			case frameDesktopCopy:
-				h.Publish(hub.OriginDesktop, frame.text)
+				h.PublishFromDesktop(peerID, hub.OriginDesktop, frame.text)
 			case framePhoneCopy:
-				h.Publish(hub.OriginDesktopFromPhone, frame.text)
+				h.PublishFromDesktop(peerID, hub.OriginDesktopFromPhone, frame.text)
 			case frameBridgeState:
 				if v2 {
-					h.SetPeerPhoneReady(frame.phoneReady)
+					peer.SetPhoneReady(frame.phoneReady)
 				}
 			}
 		case <-bridgeNotify:

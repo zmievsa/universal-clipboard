@@ -391,3 +391,99 @@ func TestTransportV1Interop_WhenLegacyClientHasNoALPN_ShouldFallbackAndReplaceSt
 		t.Fatal("stale session was not closed on reconnect")
 	}
 }
+
+func TestMultiPeerBroadcast_WhenTwoCompanionsConnect_ShouldRelayAcrossAllThreeWithoutEcho(t *testing.T) {
+	dirHub := filepath.Join(t.TempDir(), "hub")
+	dirComp1 := filepath.Join(t.TempDir(), "comp1")
+	dirComp2 := filepath.Join(t.TempDir(), "comp2")
+	for _, d := range []string{dirHub, dirComp1, dirComp2} {
+		if err := InitIdentity(d, false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := PairPeer(dirHub, hub.RoleListen, filepath.Join(dirComp1, "cert.pem"), "127.0.0.1:0", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddPeer(dirHub, filepath.Join(dirComp2, "cert.pem"), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := PairPeer(dirComp1, hub.RoleConnect, filepath.Join(dirHub, "cert.pem"), "mdns", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := PairPeer(dirComp2, hub.RoleConnect, filepath.Join(dirHub, "cert.pem"), "mdns", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfgHub, err := LoadConfig(dirHub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfgHub.PeerIDs) != 2 {
+		t.Fatalf("PeerIDs = %v, want 2", cfgHub.PeerIDs)
+	}
+	cfg1, err := LoadConfig(dirComp1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := LoadConfig(dirComp2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	boardHub, board1, board2 := newStubBoard(), newStubBoard(), newStubBoard()
+	hHub := hub.New(boardHub, hub.Config{DesktopRole: hub.RoleListen}, 1)
+	h1 := hub.New(board1, hub.Config{DesktopRole: hub.RoleConnect}, 2)
+	h2 := hub.New(board2, hub.Config{DesktopRole: hub.RoleConnect}, 3)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go hHub.RunWayland(ctx)
+	go h1.RunWayland(ctx)
+	go h2.RunWayland(ctx)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", ServerTLSConfig(cfgHub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listenDone := make(chan error, 1)
+	go func() { listenDone <- ListenAndServe(ctx, ln, hHub, 256<<10) }()
+	defer func() {
+		cancel()
+		<-listenDone
+	}()
+
+	c1, err := DialPeer(ctx, ln.Addr().String(), 2*time.Second, ClientTLSConfig(cfg1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ServeConn(ctx, c1, h1, 256<<10)
+
+	c2, err := DialPeer(ctx, ln.Addr().String(), 2*time.Second, ClientTLSConfig(cfg2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ServeConn(ctx, c2, h2, 256<<10)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if h1.Snapshot().Desktop.State == "connected" && h2.Snapshot().Desktop.State == "connected" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if h1.Snapshot().Desktop.State != "connected" || h2.Snapshot().Desktop.State != "connected" {
+		t.Fatalf("peers not connected: c1=%+v c2=%+v", h1.Snapshot().Desktop, h2.Snapshot().Desktop)
+	}
+
+	h1.Publish(hub.OriginWayland, "from-comp1")
+	expectBoardWrite(t, boardHub, "from-comp1")
+	expectBoardWrite(t, board2, "from-comp1")
+	select {
+	case echoed := <-board1.written:
+		t.Fatalf("comp1 echoed its own copy: %q", echoed)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	hHub.Publish(hub.OriginWayland, "from-hub")
+	expectBoardWrite(t, board1, "from-hub")
+	expectBoardWrite(t, board2, "from-hub")
+}

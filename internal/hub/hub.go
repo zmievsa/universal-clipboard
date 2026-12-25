@@ -2,6 +2,8 @@ package hub
 
 import (
 	"context"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -108,6 +110,32 @@ type Config struct {
 	OnStatus        func(Snapshot)
 }
 
+type DesktopPeer struct {
+	hub           *Hub
+	id            string
+	v2            bool
+	addr          string
+	phoneReady    bool
+	outbound      *OutboundQueue
+	bridgeStateCh chan struct{}
+}
+
+func (p *DesktopPeer) Outbound() *OutboundQueue {
+	return p.outbound
+}
+
+func (p *DesktopPeer) BridgeStateNotify() <-chan struct{} {
+	return p.bridgeStateCh
+}
+
+func (p *DesktopPeer) SetPhoneReady(ready bool) {
+	p.hub.setAttachedPeerPhoneReady(p, ready)
+}
+
+func (p *DesktopPeer) Detach(state, detail string) {
+	p.hub.detachDesktopPeer(p, state, detail)
+}
+
 type Hub struct {
 	desktop Desktop
 	limit   int
@@ -128,6 +156,7 @@ type Hub struct {
 	desktopV2        bool
 	localPhoneReady  bool
 	peerPhoneReady   bool
+	peers            map[string]*DesktopPeer
 	iphoneSnap       TransportSnapshot
 	desktopSnap      TransportSnapshot
 	onStatus         func(Snapshot)
@@ -162,6 +191,7 @@ func New(desktop Desktop, cfg Config, pid int) *Hub {
 		phoneDisabled:   cfg.PhoneDisabled,
 		desktopRole:     cfg.DesktopRole,
 		desktopDisabled: cfg.DesktopDisabled,
+		peers:           make(map[string]*DesktopPeer),
 		iphoneSnap:      TransportSnapshot{State: iphoneState},
 		desktopSnap:     TransportSnapshot{State: desktopState},
 		onStatus:        cfg.OnStatus,
@@ -214,6 +244,14 @@ func (h *Hub) RunWayland(ctx context.Context) error {
 }
 
 func (h *Hub) Publish(origin Origin, text string) {
+	h.publishWithSender("", origin, text)
+}
+
+func (h *Hub) PublishFromDesktop(senderID string, origin Origin, text string) {
+	h.publishWithSender(senderID, origin, text)
+}
+
+func (h *Hub) publishWithSender(senderID string, origin Origin, text string) {
 	if text == "" || len(text) > h.limit || !utf8.ValidString(text) {
 		return
 	}
@@ -224,12 +262,22 @@ func (h *Hub) Publish(origin Origin, text string) {
 	desktopConnected := h.desktopConnected
 	desktopV2 := h.desktopV2
 	canForwardToPhone := h.shouldRunPhoneLocked() && h.localPhoneReady
+	targets := make([]*DesktopPeer, 0, len(h.peers))
+	for _, p := range h.peers {
+		if senderID != "" && p.id == senderID {
+			continue
+		}
+		targets = append(targets, p)
+	}
 	h.mu.Unlock()
 
 	switch origin {
 	case OriginWayland:
 		if desktopConnected {
 			h.desktopOut.Push(OutboundItem{Text: text, FromPhone: false})
+		}
+		for _, p := range targets {
+			p.outbound.Push(OutboundItem{Text: text, FromPhone: false})
 		}
 		if canForwardToPhone {
 			h.phoneOut.Push(OutboundItem{Text: text})
@@ -238,11 +286,28 @@ func (h *Hub) Publish(origin Origin, text string) {
 		if desktopConnected && desktopV2 {
 			h.desktopOut.Push(OutboundItem{Text: text, FromPhone: true})
 		}
+		for _, p := range targets {
+			if p.v2 {
+				p.outbound.Push(OutboundItem{Text: text, FromPhone: true})
+			}
+		}
 	case OriginDesktop:
 		if canForwardToPhone {
 			h.phoneOut.Push(OutboundItem{Text: text})
 		}
+		if senderID != "" {
+			for _, p := range targets {
+				p.outbound.Push(OutboundItem{Text: text, FromPhone: false})
+			}
+		}
 	case OriginDesktopFromPhone:
+		if senderID != "" {
+			for _, p := range targets {
+				if p.v2 {
+					p.outbound.Push(OutboundItem{Text: text, FromPhone: true})
+				}
+			}
+		}
 	}
 }
 
@@ -294,13 +359,144 @@ func (h *Hub) SetLocalPhoneReady(ready bool, state, detail string) {
 	if state != "" {
 		h.iphoneSnap = TransportSnapshot{State: state, Detail: detail}
 	}
+	notifyPeers := make([]chan struct{}, 0, len(h.peers))
+	if prevReady != ready {
+		for _, p := range h.peers {
+			notifyPeers = append(notifyPeers, p.bridgeStateCh)
+		}
+	}
 	snap, cb := h.snapshotLocked(), h.onStatus
 	h.mu.Unlock()
 	if prevReady != ready {
 		signalChannel(h.bridgeStateCh)
+		for _, ch := range notifyPeers {
+			signalChannel(ch)
+		}
 	}
 	if cb != nil {
 		cb(snap)
+	}
+}
+
+func (h *Hub) AttachDesktopPeer(id string, v2 bool, peerAddr string) *DesktopPeer {
+	p := &DesktopPeer{
+		hub:           h,
+		id:            id,
+		v2:            v2,
+		addr:          peerAddr,
+		outbound:      NewOutboundQueue(),
+		bridgeStateCh: make(chan struct{}, 1),
+	}
+	h.mu.Lock()
+	prevShouldPhone := h.shouldRunPhoneLocked()
+	h.peers[id] = p
+	h.recomputePeersLocked("waiting", "")
+	nextShouldPhone := h.shouldRunPhoneLocked()
+	h.syncStandbyLocked(nextShouldPhone)
+	snap, cb := h.snapshotLocked(), h.onStatus
+	h.mu.Unlock()
+	if prevShouldPhone != nextShouldPhone {
+		signalChannel(h.phonePolicyCh)
+	}
+	if cb != nil {
+		cb(snap)
+	}
+	return p
+}
+
+func (h *Hub) detachDesktopPeer(p *DesktopPeer, state, detail string) {
+	h.mu.Lock()
+	if h.peers[p.id] != p {
+		h.mu.Unlock()
+		return
+	}
+	prevShouldPhone := h.shouldRunPhoneLocked()
+	delete(h.peers, p.id)
+	p.outbound.Clear()
+	h.recomputePeersLocked(state, detail)
+	nextShouldPhone := h.shouldRunPhoneLocked()
+	h.syncStandbyLocked(nextShouldPhone)
+	snap, cb := h.snapshotLocked(), h.onStatus
+	h.mu.Unlock()
+	if prevShouldPhone != nextShouldPhone {
+		signalChannel(h.phonePolicyCh)
+	}
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+func (h *Hub) setAttachedPeerPhoneReady(p *DesktopPeer, ready bool) {
+	h.mu.Lock()
+	if h.peers[p.id] != p {
+		h.mu.Unlock()
+		return
+	}
+	prevShouldPhone := h.shouldRunPhoneLocked()
+	p.phoneReady = ready
+	h.recomputePeersLocked("waiting", "")
+	nextShouldPhone := h.shouldRunPhoneLocked()
+	h.syncStandbyLocked(nextShouldPhone)
+	snap, cb := h.snapshotLocked(), h.onStatus
+	h.mu.Unlock()
+	if prevShouldPhone != nextShouldPhone {
+		signalChannel(h.phonePolicyCh)
+	}
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+func (h *Hub) recomputePeersLocked(idleState, idleDetail string) {
+	if len(h.peers) == 0 {
+		h.desktopConnected = false
+		h.desktopV2 = false
+		h.peerPhoneReady = false
+		h.desktopOut.Clear()
+		if idleState != "" {
+			h.desktopSnap = TransportSnapshot{State: idleState, Detail: idleDetail}
+		}
+		return
+	}
+	h.desktopConnected = true
+	anyV2 := false
+	anyV1 := false
+	anyPhoneReady := false
+	addrs := make([]string, 0, len(h.peers))
+	for _, p := range h.peers {
+		if p.v2 {
+			anyV2 = true
+			if p.phoneReady {
+				anyPhoneReady = true
+			}
+		} else {
+			anyV1 = true
+		}
+		if p.addr != "" {
+			addrs = append(addrs, p.addr)
+		}
+	}
+	sort.Strings(addrs)
+	h.desktopV2 = anyV2
+	h.peerPhoneReady = anyPhoneReady
+	proto := "v1"
+	if anyV2 && anyV1 {
+		proto = "uclip/2+v1"
+	} else if anyV2 {
+		proto = "uclip/2"
+	}
+	h.desktopSnap = TransportSnapshot{
+		State:    "connected",
+		Protocol: proto,
+		PeerAddr: strings.Join(addrs, ", "),
+	}
+}
+
+func (h *Hub) syncStandbyLocked(nextShouldPhone bool) {
+	if !nextShouldPhone && h.phoneConfigured && !h.phoneDisabled {
+		h.iphoneSnap = TransportSnapshot{State: "standby", Detail: "peer bridging iPhone"}
+	} else if nextShouldPhone && h.iphoneSnap.State == "standby" {
+		h.iphoneSnap = TransportSnapshot{State: "waiting"}
 	}
 }
 

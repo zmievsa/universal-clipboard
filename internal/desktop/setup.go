@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ type Config struct {
 	Roots     *x509.CertPool
 	ServiceID string
 	PeerID    string
+	PeerIDs   []string
 }
 
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
@@ -216,22 +218,62 @@ func ParseConnectionFile(path string) (hub.Role, string, error) {
 	return hub.RoleNone, "", errors.New("connection file must set LISTEN or CONNECT")
 }
 
+func AddPeer(dir, peerSource string, in io.Reader, out io.Writer) error {
+	if peerSource == "" {
+		return errors.New("set --peer to the peer certificate path or - for stdin")
+	}
+	var peerPEM []byte
+	var err error
+	if peerSource == "-" {
+		peerPEM, err = io.ReadAll(io.LimitReader(in, 64<<10))
+	} else {
+		peerPEM, err = os.ReadFile(peerSource)
+	}
+	if err != nil {
+		return err
+	}
+	peerCert, err := ParsePeerCertificate(peerPEM)
+	if err != nil {
+		return err
+	}
+	peersDir := filepath.Join(dir, "peers.d")
+	if err := os.MkdirAll(peersDir, 0700); err != nil {
+		return err
+	}
+	serviceID := ServiceName(peerCert.Raw)
+	dest := filepath.Join(peersDir, serviceID+".pem")
+	if err := WriteFileAtomic(dest, peerPEM, 0644); err != nil {
+		return err
+	}
+	if out != nil {
+		fmt.Fprintf(out, "dir: %s\n", dir)
+		fmt.Fprintf(out, "peer_service: %s\n", serviceID)
+		fmt.Fprintf(out, "peer_file: %s\n", dest)
+		fmt.Fprintln(out, "next: systemctl --user restart uclip.service")
+	}
+	return nil
+}
+
 func LoadConfig(dir string) (*Config, error) {
 	identity, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
 	if err != nil {
 		return nil, err
 	}
-	peerPEM, err := os.ReadFile(filepath.Join(dir, "peer.pem"))
-	if err != nil {
-		return nil, err
-	}
-	peerCert, err := ParsePeerCertificate(peerPEM)
+	certs, err := loadPeerCertificates(dir)
 	if err != nil {
 		return nil, err
 	}
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(peerPEM) {
-		return nil, errors.New("invalid peer certificate")
+	seen := make(map[string]struct{}, len(certs))
+	peerIDs := make([]string, 0, len(certs))
+	for _, cert := range certs {
+		id := ServiceName(cert.Raw)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		roots.AddCert(cert)
+		peerIDs = append(peerIDs, id)
 	}
 	role, addr, err := ParseConnectionFile(filepath.Join(dir, "connection"))
 	if err != nil {
@@ -242,9 +284,47 @@ func LoadConfig(dir string) (*Config, error) {
 		Role:      role,
 		Address:   addr,
 		Identity:  identity,
-		PeerCert:  peerCert,
+		PeerCert:  certs[0],
 		Roots:     roots,
 		ServiceID: ServiceName(identity.Certificate[0]),
-		PeerID:    ServiceName(peerCert.Raw),
+		PeerID:    peerIDs[0],
+		PeerIDs:   peerIDs,
 	}, nil
+}
+
+func loadPeerCertificates(dir string) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	peerPath := filepath.Join(dir, "peer.pem")
+	if raw, err := os.ReadFile(peerPath); err == nil {
+		parsed, parseErr := ParsePeerCertificates(raw)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		certs = append(certs, parsed...)
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "peers.d"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".pem") {
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(dir, "peers.d", entry.Name()))
+		if readErr != nil {
+			return nil, readErr
+		}
+		parsed, parseErr := ParsePeerCertificates(raw)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		certs = append(certs, parsed...)
+	}
+	if len(certs) == 0 {
+		return nil, os.ErrNotExist
+	}
+	return certs, nil
 }

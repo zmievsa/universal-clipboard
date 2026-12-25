@@ -41,7 +41,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return err
 	}
 	if len(args) == 0 {
-		return errors.New("usage: uclip run | status | pair iphone | desktop init|pair | enable|disable iphone|desktop | migrate | disable-legacy-wifi")
+		return errors.New("usage: uclip run | status | pair iphone | desktop init|pair|add-peer | enable|disable iphone|desktop | migrate | disable-legacy-wifi")
 	}
 	paths, err := resolvePaths()
 	if err != nil {
@@ -81,13 +81,13 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "disable":
 		return setTransportEnabled(paths, args[1:], false, out)
 	default:
-		return errors.New("usage: uclip run | status | pair iphone | desktop init|pair | enable|disable iphone|desktop | migrate | disable-legacy-wifi")
+		return errors.New("usage: uclip run | status | pair iphone | desktop init|pair|add-peer | enable|disable iphone|desktop | migrate | disable-legacy-wifi")
 	}
 }
 
 func runDesktopCommand(defaultDir string, args []string, in io.Reader, out io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: uclip desktop init|pair")
+		return errors.New("usage: uclip desktop init|pair|add-peer")
 	}
 	switch args[0] {
 	case "init":
@@ -110,8 +110,17 @@ func runDesktopCommand(defaultDir string, args []string, in io.Reader, out io.Wr
 			return errors.New("usage: uclip desktop pair --role listen|connect --peer CERT_PATH|- [--addr ADDR] [--dir PATH]")
 		}
 		return desktop.PairPeer(*dir, hub.Role(*role), *peer, *addr, in, out)
+	case "add-peer":
+		fs := flag.NewFlagSet("desktop add-peer", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		dir := fs.String("dir", defaultDir, "")
+		peer := fs.String("peer", "", "")
+		if err := fs.Parse(args[1:]); err != nil {
+			return errors.New("usage: uclip desktop add-peer --peer CERT_PATH|- [--dir PATH]")
+		}
+		return desktop.AddPeer(*dir, *peer, in, out)
 	default:
-		return errors.New("usage: uclip desktop init|pair")
+		return errors.New("usage: uclip desktop init|pair|add-peer")
 	}
 }
 
@@ -391,9 +400,14 @@ func runStatus(ctx context.Context, paths configPaths, out io.Writer) error {
 	} else if fileExists(filepath.Join(paths.desktopDir, "cert.pem")) || fileExists(filepath.Join(paths.desktopDir, "connection")) {
 		desktopState = fmt.Sprintf("error (%v)", deskErr)
 	}
-	fmt.Fprintf(out, "desktop: %s", desktopState)
 	if deskCfg != nil {
-		fmt.Fprintf(out, " (role=%s addr=%s local=%s peer=%s)", deskCfg.Role, deskCfg.Address, deskCfg.ServiceID, deskCfg.PeerID)
+		if len(deskCfg.PeerIDs) > 1 {
+			fmt.Fprintf(out, "desktop: %s (role=%s addr=%s local=%s peers=%s)", desktopState, deskCfg.Role, deskCfg.Address, deskCfg.ServiceID, strings.Join(deskCfg.PeerIDs, ","))
+		} else {
+			fmt.Fprintf(out, "desktop: %s (role=%s addr=%s local=%s peer=%s)", desktopState, deskCfg.Role, deskCfg.Address, deskCfg.ServiceID, deskCfg.PeerID)
+		}
+	} else {
+		fmt.Fprintf(out, "desktop: %s", desktopState)
 	}
 	fmt.Fprintln(out)
 

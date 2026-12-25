@@ -40,7 +40,8 @@ func FindAvahiBinary(name string) (string, error) {
 	return path, nil
 }
 
-func ParsePeerCertificate(pemBytes []byte) (*x509.Certificate, error) {
+func ParsePeerCertificates(pemBytes []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
 	for len(pemBytes) > 0 {
 		block, rest := pem.Decode(pemBytes)
 		if block == nil {
@@ -48,10 +49,25 @@ func ParsePeerCertificate(pemBytes []byte) (*x509.Certificate, error) {
 		}
 		pemBytes = rest
 		if block.Type == "CERTIFICATE" {
-			return x509.ParseCertificate(block.Bytes)
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil, err
+			}
+			certs = append(certs, cert)
 		}
 	}
-	return nil, errors.New("invalid peer certificate")
+	if len(certs) == 0 {
+		return nil, errors.New("invalid peer certificate")
+	}
+	return certs, nil
+}
+
+func ParsePeerCertificate(pemBytes []byte) (*x509.Certificate, error) {
+	certs, err := ParsePeerCertificates(pemBytes)
+	if err != nil {
+		return nil, err
+	}
+	return certs[0], nil
 }
 
 func ServiceName(certDER []byte) string {
